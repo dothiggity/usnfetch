@@ -198,6 +198,14 @@ func ParseLink(link string) (*Link, error) {
 			l.ManifestMsgids = append(l.ManifestMsgids, m)
 		}
 	}
+	if len(l.ManifestMsgids) == 0 {
+		return nil, errors.New("share link lacks the manifest's Message-ID")
+	}
+	for _, m := range l.ManifestMsgids {
+		if strings.ContainsFunc(m, func(r rune) bool { return r <= ' ' || r == 0x7f || r == '<' || r == '>' }) {
+			return nil, errors.New("share link has a Message-ID with spaces or control characters in it")
+		}
+	}
 	l.FolderID = segs[1]
 	if len(segs) > 2 {
 		if fp := strings.ToLower(segs[2]); lowerHex(fp, 32, 64) {

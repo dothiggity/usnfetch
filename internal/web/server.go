@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net"
@@ -66,6 +67,8 @@ type Server struct {
 	games     listCache[gameSet] // game lists for the game search (games.go)
 	bios      listCache[biosSet] // BIOS lists for the BIOS search (bios.go)
 	insideMu  sync.Mutex         // one share's contents worked out at a time (inside.go)
+	loginOnce sync.Once
+	loginSlot chan struct{} // one password check at a time (loginTurn)
 }
 
 type session struct {
@@ -203,10 +206,30 @@ func (s *Server) api(pattern string, h handler) {
 	})
 }
 
-func body(r *http.Request) map[string]any {
+// maxBody: the most a request may send. An opened or pasted link list (a saved web page,
+// say) is the biggest thing the web app sends; past this the body reads as empty.
+const maxBody = 128 << 20
+
+func body(r *http.Request) map[string]any { return bodyMax(r, maxBody) }
+
+func bodyMax(r *http.Request, n int64) map[string]any {
 	m := map[string]any{}
-	_ = json.NewDecoder(r.Body).Decode(&m)
+	_ = json.NewDecoder(io.LimitReader(r.Body, n)).Decode(&m)
 	return m
+}
+
+// loginTurn waits up to 5 s for the one password check allowed at a time: PBKDF2 is slow
+// on purpose, so tries can't be run side by side, and a failed one holds it for a second.
+func (s *Server) loginTurn() bool {
+	s.loginOnce.Do(func() { s.loginSlot = make(chan struct{}, 1) })
+	t := time.NewTimer(5 * time.Second)
+	defer t.Stop()
+	select {
+	case s.loginSlot <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func str(v any) string {
@@ -489,16 +512,30 @@ func (s *Server) loadShare(ss *session, password string) {
 			autoCheck = true
 		}
 	}
-	ss.mu.Lock()
-	ss.Index, ss.Check, ss.State = ix, info["check"], "ready"
-	if autoCheck {
-		autoCheck = !ss.Checking
-		ss.Checking = true
+	// closed while it loaded (Stop on the share page, or idle): closeSession had no index
+	// to let go of then, so it's let go of here, or it would stay open and pinned
+	s.smu.Lock()
+	live := s.sessions[ss.ID] == ss
+	if live {
+		ss.mu.Lock()
+		ss.Index, ss.Check, ss.State = ix, info["check"], "ready"
+		if autoCheck {
+			autoCheck = !ss.Checking
+			ss.Checking = true
+		}
+		if ss.Title == "" {
+			ss.Title = name
+		}
+		ss.mu.Unlock()
 	}
-	if ss.Title == "" {
-		ss.Title = name
+	s.smu.Unlock()
+	if !live {
+		s.M.UnpinIndex(ix.Path)
+		ix.Close()
+		app.ReleaseMemory()
+		s.M.TidyIndexCache()
+		return
 	}
-	ss.mu.Unlock()
 	ss.log(fmt.Sprintf("ready: %s files, %.2f GB", commas(sum.Files), float64(sum.Size)/1e9))
 	if autoCheck {
 		ss.log("checking availability: a sample of its articles")
@@ -663,7 +700,14 @@ func (s *Server) routes() {
 		if stored == "" {
 			return map[string]any{"ok": true}, nil
 		}
-		if !CheckPassword(str(body(r)["password"]), stored) {
+		// anyone who can reach the port can call this: a small body, sent promptly
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
+		pw := str(bodyMax(r, 64<<10)["password"])
+		if !s.loginTurn() {
+			return nil, fail(429, "too many login attempts at once; try again in a moment", "busy")
+		}
+		defer func() { <-s.loginSlot }()
+		if !CheckPassword(pw, stored) {
 			time.Sleep(time.Second)
 			return nil, fail(401, "wrong password", "bad_password")
 		}

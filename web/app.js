@@ -26,6 +26,32 @@ function h(tag, attrs, ...kids) {
 // replaceChildren that skips null/false placeholders (the DOM would print them as text)
 const put = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 
+// what the pointer is pressed on, from pointerdown until its click: a repaint in between
+// would swap the button out from under the click, and the click would never arrive
+let pressed = null, pressN = 0;
+addEventListener("pointerdown", (ev) => { pressed = ev.target; pressN++; }, true);
+addEventListener("click", () => { pressed = null; }, true);
+addEventListener("pointerup", () => { const n = pressN; setTimeout(() => { if (n === pressN) pressed = null; }, 0); }, true);   // no click came
+addEventListener("pointercancel", () => { pressed = null; }, true);
+
+// putLive: put for a repaint on a timer. It leaves el as it is (and says false) while the
+// pointer is pressed in it or text in it is selected, so the next tick paints instead, and
+// keyboard focus stays on the same spot (the same button in the same row) after it.
+function putLive(el, ...kids) {
+  if (pressed && el.contains(pressed)) return false;
+  const sel = getSelection();
+  if (sel && !sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode))) return false;
+  const a = document.activeElement, path = [];
+  if (a && a !== el && el.contains(a)) for (let n = a; n !== el; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
+  put(el, ...kids);
+  if (path.length) {
+    let n = el;
+    for (const i of path) n = n && n.children[i];
+    if (n && n.tagName === a.tagName && n.textContent === a.textContent && n.getAttribute("title") === a.getAttribute("title")) n.focus({ preventScroll: true });
+  }
+  return true;
+}
+
 const ICONS = {
   catalog: "M4 5h16M4 12h16M4 19h10", activity: "M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14",
   settings: "M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z",
@@ -338,7 +364,7 @@ function renderStatusBar(s, look) {
   };
   const prog = cur && cur.state === "downloading" ? progBar(cur.bytes, cur.size, cur.eta)
     : idx && !idx.saving ? progBar(idx.done, idx.total, idx.rate > 0 ? (idx.total - idx.done) / idx.rate : 0) : null;
-  put(bar,
+  putLive(bar,
     h("img", { class: "sb-icon", src: `/static/icon-${look}.png`, alt: "" }),
     h("a", { class: "sb-main", href, title: open1 ? "Open this share" : "Open Activity" }, main),
     prog,
@@ -907,14 +933,14 @@ async function pageCatalog() {
         onclick: (ev) => { ev.preventDefault(); checkLinks(unchecked.map((e) => e.id)); } }, `check ${unchecked.length} unchecked link${unchecked.length === 1 ? "" : "s"}`) : null];
   }
 
-  function render() {
+  function render(live) {   // live: the 4 s poll (putLive)
     const total = data.entries.length;
     lsel.classList.toggle("on", !!f.launcher); dsel.classList.toggle("on", !!f.device); seenSel.classList.toggle("on", !!f.seen);   // a filter is narrowing the list
     for (const el of filters) el.classList.toggle("hidden", !total);   // nothing to filter yet
     showOn();
     thead.classList.toggle("hidden", !total);
     const vis = visible();
-    tbody.replaceChildren(...vis.map((e) => {
+    (live === true ? putLive : put)(tbody, ...vis.map((e) => {
       const cb = h("input", { type: "checkbox", checked: sel.has(e.id), onchange: () => { cb.checked ? sel.add(e.id) : sel.delete(e.id); render(); } });
       return h("tr", { class: (sel.has(e.id) ? "sel " : "") + (e.cached ? "seen" : "") },
         h("td", { class: "cb" }, cb),
@@ -969,21 +995,21 @@ async function pageCatalog() {
     }
   }
 
-  async function load() {
+  async function load(live) {
     data = Object.assign(await api("/catalog"), { no_provider: data.no_provider });
     src.replaceChildren(h("option", { value: "" }, "All sources"), ...data.sources.map((s) => h("option", { value: s, selected: f.source === s }, s)));
     fillTagMenus();
     const n = (pred) => data.entries.filter(pred).length;
     seenSel.replaceChildren(...[["", "Opened or not", null], ["opened", "Opened before", n(opened)], ["cached", "Cached (opens fast)", n((e) => e.cached)],
       ["new", "Not opened yet", n((e) => !opened(e))]].map(([v, l, c]) => h("option", { value: v, selected: f.seen === v }, c == null ? l : `${l} (${c})`)));
-    render();
+    render(live);
   }
   await load();
   if (pendingCatalogAction) {
     const act = pendingCatalogAction; pendingCatalogAction = null;
     act === "import" ? importDialog(load) : openLinkDialog();
   }
-  every(4000, () => { if (!document.hidden && !$(".modal-back")) load().catch(() => {}); });
+  every(4000, () => { if (!document.hidden && !$(".modal-back")) load(true).catch(() => {}); });
 }
 
 // insideShort: a build's games in a catalog row, "7,628 games · 16 systems", the systems one by
@@ -1882,6 +1908,9 @@ async function renderShare(s, path) {
     load();
   }
   let gal = { next: 0, truncated: false, shown: 0, matched: 0, hidden: 0 };
+  // each fresh listing (another folder, sort or view) starts a new turn, and an answer from an
+  // older turn is dropped; "Load more" goes one at a time, each starting where the last ended
+  let listTurn = 0, galTurn = 0, moreBusy = false;
   const initials = (t) => (t.match(/[\p{L}\p{N}]+/gu) || []).slice(0, 3).map((w) => w[0]).join("").toUpperCase();
   function card(it) {
     const f = it.file, meta = { size: f.size };
@@ -1908,10 +1937,14 @@ async function renderShare(s, path) {
   }
   async function loadGallery(more = false) {
     let g;
+    if (more && moreBusy) return;
+    const turn = more ? galTurn : ++galTurn;
     if (!more) { put(grid, h("div", { class: "empty" }, h("span", { class: "spin" }), " finding box art…")); boxes = []; }
+    if (more) moreBusy = true;
     try { g = await api(`/shares/${sid}/gallery?path=${encodeURIComponent(path)}&offset=${more ? gal.next : 0}&limit=300&sort=${ssort}`); }
     catch (e) { if (e.code === "not_open") { route(); return; } fail(e); return; }
-    if (mode !== "list" || !showGallery()) return;
+    finally { if (more) moreBusy = false; }
+    if (turn !== galTurn || mode !== "list" || !showGallery()) return;
     if (!more) {
       gal = { next: 0, truncated: false, shown: 0, matched: 0, hidden: 0 };
       grid.replaceChildren();
@@ -1933,10 +1966,14 @@ async function renderShare(s, path) {
   }
   async function load(more = false) {
     let t;
+    if (more && moreBusy) return;
+    const turn = more ? listTurn : ++listTurn;
     const offset = more ? lst.files.length : 0;
+    if (more) moreBusy = true;
     try { t = await api(`/shares/${sid}/tree?path=${encodeURIComponent(path)}&offset=${offset}&limit=${PAGE}&sort=${ssort}`); }
     catch (e) { if (e.code === "not_open") { route(); return; } fail(e); return; }   // closed (idle or restart): re-open
-    if (mode !== "list") return;
+    finally { if (more) moreBusy = false; }
+    if (turn !== listTurn || mode !== "list") return;
     // a share that is one folder at the top: that folder is where it starts
     if (!more && !path && t.folders.length === 1 && !t.files.length) {
       loneTop.set(sid, t.folders[0].path);
@@ -2107,7 +2144,7 @@ async function pageActivity() {
   const act = (fn) => async () => { try { await fn(); refresh(); } catch (e) { fail(e); } };
   let dragging = null, moved = null;
   const commitOrder = () => api("/jobs/reorder", { body: { ids: [...qbox.querySelectorAll(".job")].map((e) => e.dataset.id) } }).then(refresh).catch(fail);
-  async function refresh() {
+  async function refresh(live) {   // live: the 1.5 s poll (putLive)
     if (dragging) return;   // a re-render would drop the row being dragged
     let d; try { d = await api("/jobs"); } catch { return; }
     if (dragging) return;
@@ -2117,10 +2154,11 @@ async function pageActivity() {
     const going = d.queue.filter((j) => j.state !== "paused");   // paused one by one: not in the ETA
     const left = leftOf(d.queue), unknownN = going.filter((j) => !j.size).length;
     const speed = d.queue.reduce((a, j) => a + (j.rate || 0), 0);
-    put(qsum, d.queue.length ? [`${d.queue.length} job${d.queue.length === 1 ? "" : "s"}`, left || unknownN ? ` · ${fmtBytes(left)}${unknownN ? "+" : ""} left` : "",
+    const paint = live === true ? putLive : put;
+    paint(qsum, d.queue.length ? [`${d.queue.length} job${d.queue.length === 1 ? "" : "s"}`, left || unknownN ? ` · ${fmtBytes(left)}${unknownN ? "+" : ""} left` : "",
       held ? " · paused" : speed > 0 ? [" · ", h("b", {}, fmtRate(speed)), unknownN ? "" : [" · ETA ", h("b", {}, fmtEta(leftOf(going) / speed))]] : ""] : null);
     const ids = d.queue.map((x) => x.job_id);
-    put(qbox, ...(d.queue.length ? d.queue.map((j, idx) => {
+    paint(qbox, ...(d.queue.length ? d.queue.map((j, idx) => {
       const p = pct(j.bytes, j.size);
       const waiting = j.state === "queued" || j.state === "paused";
       const fp = j.file_pos && j.file_pos[1] > 1 ? `file ${j.file_pos[0]}/${j.file_pos[1]}` : "";
@@ -2161,7 +2199,7 @@ async function pageActivity() {
               j.missing ? h("span", { class: "chip warn" }, `${j.missing} missing`) : null, j.detail ? h("span", { class: "faint" }, j.detail) : null)]);
       return row;
     }) : [emptyState("activity", "Nothing downloading", "Queue shares from the catalog, a share page, or Add links.")]));
-    put(hbox, d.history.length ? h("table", { class: "t cardrows" },
+    paint(hbox, d.history.length ? h("table", { class: "t cardrows" },
       h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "State"), h("th", {}, "Detail"), h("th", { class: "right" }, "Size"), h("th", {}, "Finished"), h("th", { class: "act" }, ""))),
       h("tbody", {}, d.history.map((j) => h("tr", {},
         h("td", { class: "title-cell" }, h("div", { class: "t1" }, j.name, j.picked ? h("span", { class: "picked" }, " — " + j.picked) : null),
@@ -2179,13 +2217,18 @@ async function pageActivity() {
             j.out_dir ? ["Copy folder path", () => copyText(j.out_dir)] : null,
             ["Remove from history (files stay)", act(() => api(`/jobs/${j.job_id}`, { method: "DELETE" }))],
             j.library ? null : ["Delete the files too…", act(async () => {
-              if (await confirmBox("Delete files", `Delete “${jobLabel(j)}” and its folder${j.out_dir ? " " + j.out_dir : ""}? This can't be undone.`, "Delete files", "danger solid")) await api(`/jobs/${j.job_id}?files=1`, { method: "DELETE" });
+              // every download of a share lands in one folder: it goes with the last job that has it
+              const same = (o) => o.job_id !== j.job_id && o.out_dir && j.out_dir && o.out_dir.toLowerCase() === j.out_dir.toLowerCase();
+              const shared = [...d.queue, ...d.history].some(same);
+              const msg = shared ? `Another job downloads to ${j.out_dir} too, so the folder stays until that job is deleted with its files. Remove “${jobLabel(j)}” from History now?`
+                : `Delete “${jobLabel(j)}” and its folder${j.out_dir ? " " + j.out_dir : ""}? This can't be undone.`;
+              if (await confirmBox("Delete files", msg, shared ? "Remove" : "Delete files", "danger solid")) await api(`/jobs/${j.job_id}?files=1`, { method: "DELETE" });
             }), "danger"],
           ]) }, icon("more"))))))) : emptyState(null, null, "No finished jobs yet"));
   }
   page.onThrottle = refresh;
   page.onJobDone = () => refresh();
-  every(1500, () => { if (!document.hidden && !$(".modal-back") && !$(".popmenu")) refresh(); });
+  every(1500, () => { if (!document.hidden && !$(".modal-back") && !$(".popmenu")) refresh(true); });
   if (pendingActivityAction) { pendingActivityAction = null; addLinksDialog(); }
 }
 
@@ -2200,9 +2243,9 @@ function dataFolderHelp(from) {
   return "Settings, the catalog, the job list and share indexes. " + ({
     flag: "Set when usnfetch starts, with --data (in its shortcut or on the command line). To move it, close usnfetch, move the folder, then change --data.",
     env: "Set by the USNFETCH_DATA environment variable. To move it, close usnfetch, move the folder, then change that variable.",
-    portable: "Beside usnfetch.exe, because there's a file called portable next to it.",
+    portable: "Beside usnfetch.exe, because there's a file called portable next to it. To move it, close usnfetch and move the whole folder usnfetch.exe is in.",
     beside: "Beside usnfetch.exe, where an older version kept its settings.",
-  }[from] || "The usual place for your user. To keep it somewhere else, start usnfetch with --data <folder>, or put an empty file called portable next to usnfetch.exe.");
+  }[from] || "The usual place for your user. To keep it somewhere else, close usnfetch and move this folder, then start usnfetch with --data <folder>. For a portable copy, move what's in it next to usnfetch.exe and add an empty file called portable there.");
 }
 const dataFolderPath = (dir) => h("div", { class: "mono", style: { wordBreak: "break-all", padding: "6px 0" } }, dir);
 
@@ -2798,7 +2841,7 @@ async function pageSystem() {
       const mem = await api("/debug/memory").catch(() => null);
       const ic = await api("/system/index-cache").catch(() => null);
       restartBtn.classList.toggle("hidden", !st.can_restart);
-      put(cards,
+      putLive(cards,
         h("div", { class: "card" }, h("div", { class: "k" }, "Version"), h("div", { class: "v" }, st.version), h("div", { class: "s" }, st.runtime || ("Python " + st.python)),
           h("div", { class: "s credit" }, "Made by ", h("a", { href: "https://github.com/dothiggity", target: "_blank", rel: "noopener" }, "dothiggity"))),
         h("div", { class: "card" }, h("div", { class: "k" }, "Free space"), h("div", { class: "v" }, fmtBytes(st.disk.free)), h("div", { class: "s", title: st.disk.path }, st.disk.path)),

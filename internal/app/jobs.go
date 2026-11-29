@@ -784,6 +784,30 @@ func (m *Manager) removeDir(j *Job) {
 		m.Log("refusing to delete " + d + ": not under the download folder")
 		return
 	}
+	// every download of one share lands in the same folder: while another job still has it
+	// (queued, running or in History), its files stay too (j is out of m.jobs by now)
+	m.mu.Lock()
+	var other *Job
+	for _, o := range m.jobs {
+		if o == j {
+			continue
+		}
+		o.mu.Lock()
+		od := o.OutDir
+		o.mu.Unlock()
+		if od == "" {
+			continue
+		}
+		if a, _ := filepath.Abs(od); strings.EqualFold(a, d) {
+			other = o
+			break
+		}
+	}
+	m.mu.Unlock()
+	if other != nil {
+		m.Log("kept " + d + ": " + other.Label() + " (" + other.ID + ") downloads to it too; delete that job's files to delete the folder")
+		return
+	}
 	_ = os.RemoveAll(d)
 	m.Log("deleted " + d)
 }
@@ -1008,9 +1032,11 @@ func (m *Manager) run(j *Job) {
 	m.finish(j, state, detail)
 }
 
+// safeName: one folder or file name, safe on Windows. Separators go too, so a name from
+// a catalog title or a request (`..\..\x`) stays one folder inside the download folder.
 func safeName(part string) string {
 	part = strings.Map(func(r rune) rune {
-		if strings.ContainsRune(`<>:"|?*`, r) || r < 0x20 {
+		if strings.ContainsRune(`<>:"/\|?*`, r) || r < 0x20 {
 			return '_'
 		}
 		return r
@@ -1288,6 +1314,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	jlog := m.jobLog(j)
 	type bad struct{ name, why string }
 	var bads []bad
+	writeFailed := false // the disk refused a write (full, say): the rest would fail the same way
 	results := map[string]map[string]any{}
 	segN := 0
 	var segmented, whole []share.FileEntry
@@ -1345,6 +1372,9 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			markDone(f.Path)
 			j.addBytes(f.Size)
 			m.SaveState()
+		} else if res.WriteErr != "" { // the engine stopped itself: not a Stop
+			bads = append(bads, bad{rel, "can't write the file: " + res.WriteErr})
+			writeFailed = true
 		} else if !eng.Stopped() {
 			why := "incomplete"
 			switch {
@@ -1362,7 +1392,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		}
 	}
 	var packedRes *engine.PackResult
-	if !j.cancel.Load() {
+	if !j.cancel.Load() && !writeFailed {
 		var todo []share.FileEntry
 		for _, f := range whole {
 			if m.Store.IsDone(j.ID, f.Path) {

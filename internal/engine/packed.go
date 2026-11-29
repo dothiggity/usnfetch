@@ -207,10 +207,14 @@ func (p *PackFetcher) stopped() bool {
 
 var errStopped = errors.New("stopped")
 
+// errIndex: the share index can't say where a packed segment is (no such entry, no
+// nonce or tag). Asking again won't change that, so its files fail.
+var errIndex = errors.New("share index")
+
 func (p *PackFetcher) one(c *nntp.Conn, pid int64, st *Stats) error {
 	seg, err := p.Index.PackSegment(pid)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errIndex, err) // the same on every try: not the connection
 	}
 	if !DownloadLimit.Wait(p.stop, max(seg.Size, 1)) {
 		return errStopped
@@ -312,7 +316,7 @@ func (p *PackFetcher) pass(pids []int64, st *Stats) []int64 {
 					missing = append(missing, pid)
 					mu.Unlock()
 					st.Missing.Add(1)
-				case errors.Is(err, ErrCorrupt) || (c != nil && !nntp.IsConnErr(err)):
+				case errors.Is(err, ErrCorrupt) || errors.Is(err, errIndex):
 					p.mu.Lock()
 					for _, w := range p.groups[pid] {
 						p.failed[w.File.Path] = err.Error()

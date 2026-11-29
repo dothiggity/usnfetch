@@ -43,12 +43,14 @@ func parseServe(name string, args []string) serveOpts {
 	data := fs.String("data", def, "data folder: settings, job state, catalog, share indexes")
 	dev := fs.String("web", "", "serve the UI from this folder instead of the built-in copy (for design work)")
 	_ = fs.Parse(args)
+	dir, _ := filepath.Abs(*data)
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "data" {
+		// --data naming the folder it would have been anyway (an older Start with Windows
+		// entry always passed it) keeps what chose it
+		if d, _ := filepath.Abs(def); f.Name == "data" && !samePath(dir, d) {
 			from = "flag"
 		}
 	})
-	dir, _ := filepath.Abs(*data)
 	return serveOpts{host: *host, port: *port, data: dir, dev: *dev, dataFrom: from, args: args}
 }
 
@@ -93,7 +95,7 @@ func startServe(o serveOpts) (*running, error) {
 		m.Shutdown(time.Second)
 		return nil, err
 	}
-	r := &running{M: m, Web: srv, URL: fmt.Sprintf("http://%s:%d/", shown, p), hs: &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second}, Done: make(chan error, 1)}
+	r := &running{M: m, Web: srv, URL: fmt.Sprintf("http://%s:%d/", shown, p), hs: &http.Server{Handler: srv, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}, Done: make(chan error, 1)}
 	fmt.Fprintf(os.Stderr, "usnfetch %s: %s  (data: %s)\n", Version, r.URL, o.data)
 	if ip := net.ParseIP(h); (ip == nil || !ip.IsLoopback()) && m.Settings.Web.PasswordHash == "" {
 		fmt.Fprintln(os.Stderr, "note: other computers are refused until a web password is set (Settings → Web access on this machine, or: usnfetch set-password)")

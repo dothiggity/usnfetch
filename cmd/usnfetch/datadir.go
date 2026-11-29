@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // defaultData is where usnfetch keeps its settings, job state, catalog and share indexes
@@ -63,4 +64,13 @@ func userDataDir() string {
 		}
 		return ""
 	}
+}
+
+// samePath: two absolute paths name the same folder (letter case aside on Windows and macOS).
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }

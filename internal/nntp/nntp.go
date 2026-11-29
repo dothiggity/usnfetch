@@ -182,7 +182,11 @@ func (c *Conn) Cmd(cmd string) (string, error) {
 
 // Body fetches an article body, dot-unstuffed, lines kept with their CRLF.
 func (c *Conn) Body(msgid string) ([]byte, error) {
-	r, err := c.Cmd("BODY <" + strings.Trim(msgid, "<>") + ">")
+	id, ok := msgidArg(msgid)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q is not a Message-ID", ErrMissing, msgid)
+	}
+	r, err := c.Cmd("BODY " + id)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +201,11 @@ func (c *Conn) Body(msgid string) ([]byte, error) {
 
 // Stat reports whether the server has the article.
 func (c *Conn) Stat(msgid string) (bool, error) {
-	r, err := c.Cmd("STAT <" + strings.Trim(msgid, "<>") + ">")
+	id, ok := msgidArg(msgid)
+	if !ok {
+		return false, nil // no server holds it
+	}
+	r, err := c.Cmd("STAT " + id)
 	if err != nil {
 		return false, err
 	}
@@ -208,6 +216,22 @@ func (c *Conn) Stat(msgid string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("nntp: STAT: %s", r)
+}
+
+// msgidArg: a Message-ID in angle brackets, ready for a command, or false when it can't
+// be one: Message-IDs come from share links and indexes, and a space, CR or LF in one
+// would end the command and start another on the account.
+func msgidArg(msgid string) (string, bool) {
+	id := strings.Trim(msgid, "<>")
+	if id == "" {
+		return "", false
+	}
+	for i := 0; i < len(id); i++ {
+		if c := id[i]; c <= ' ' || c == 0x7f || c == '<' || c == '>' {
+			return "", false
+		}
+	}
+	return "<" + id + ">", true
 }
 
 // readBlock reads a dot-terminated multi-line block.

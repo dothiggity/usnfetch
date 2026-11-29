@@ -63,7 +63,10 @@ const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 
 func autostartCommand(o serveOpts) string {
 	exe, _ := os.Executable()
-	parts := []string{syscall.EscapeArg(exe), "tray", "--no-browser", "--data", syscall.EscapeArg(o.data)}
+	parts := []string{syscall.EscapeArg(exe), "tray", "--no-browser"}
+	if o.dataFrom == "flag" { // otherwise it finds the folder the same way at sign-in
+		parts = append(parts, "--data", syscall.EscapeArg(o.data))
+	}
 	if o.dev != "" {
 		parts = append(parts, "--web", syscall.EscapeArg(o.dev))
 	}

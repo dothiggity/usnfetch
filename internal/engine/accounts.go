@@ -254,6 +254,9 @@ func NewAEAD(key []byte) (cipher.AEAD, error) {
 // failure on one copy falls through to the next. Errors: nntp.ErrMissing when every
 // copy is absent, ErrCorrupt when the ones present are damaged, else a connection error.
 func FetchAndDecrypt(c *nntp.Conn, seg share.Segment, aead cipher.AEAD, checkSize bool) ([]byte, error) {
+	if len(seg.Nonce) != aead.NonceSize() { // aead.Open panics on any other length
+		return nil, fmt.Errorf("%w: the index gives this segment a %d-byte nonce, not %d", ErrCorrupt, len(seg.Nonce), aead.NonceSize())
+	}
 	var last error = nntp.ErrMissing
 	for _, m := range seg.Msgids {
 		body, err := c.Body(m)

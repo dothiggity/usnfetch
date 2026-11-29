@@ -71,6 +71,22 @@ func (b *Bitmap) Done() int64 {
 	return b.done
 }
 
+// Reset forgets every segment marked done: the file they were written to is gone.
+func (b *Bitmap) Reset() {
+	b.mu.Lock()
+	clear(b.bits)
+	b.done, b.dirty = 0, true
+	b.mu.Unlock()
+}
+
+// Save writes the checkpoint now, whether or not anything changed.
+func (b *Bitmap) Save() error {
+	b.mu.Lock()
+	b.dirty = true
+	b.mu.Unlock()
+	return b.Flush()
+}
+
 func (b *Bitmap) Flush() error {
 	b.mu.Lock()
 	if !b.dirty {
@@ -187,6 +203,7 @@ type Result struct {
 	Complete bool             `json:"complete"`
 	SHA256OK *bool            `json:"sha256_ok,omitempty"`
 	SHA256   string           `json:"sha256,omitempty"`
+	WriteErr string           `json:"write_error,omitempty"` // writing the file failed (a full disk, say): the engine stopped
 }
 
 // Engine downloads one segmented file: every segment fetched by Message-ID over the
@@ -210,6 +227,7 @@ type Engine struct {
 	mu             sync.Mutex
 	missing        []int64
 	failed         map[int64]string
+	writeErr       string // the first write that failed (under mu)
 	queue          *workQueue
 }
 
@@ -358,6 +376,9 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 		if _, err := f.WriteAt(data, seg.Offset); err != nil {
 			e.mu.Lock()
 			e.failed[i] = "write: " + err.Error()
+			if e.writeErr == "" {
+				e.writeErr = err.Error()
+			}
 			e.mu.Unlock()
 			e.Stop()
 			return
@@ -419,18 +440,10 @@ func (e *Engine) runWorkers(f *os.File, n int, st *Stats) {
 func (e *Engine) Run() Result {
 	p := e.Plan
 	total, n := p.File.Size, p.Count
-	done0 := e.bitmap.Done()
-	var doneBytes int64
-	if done0 > 0 {
-		doneBytes = p.Index.DoneBytes(p, e.bitmap.IsDone, done0)
-	}
 	e.logf("file: %s  %.2f GiB  %d segments x %d B", p.File.Path, float64(total)/(1<<30), n, p.Index.SegmentSize)
-	if done0 > 0 {
-		e.logf("resume: %d segments already on disk (%.2f GiB)", done0, float64(doneBytes)/(1<<30))
-	}
 	e.phase.Store("preallocating")
 	t0 := time.Now()
-	f, err := preallocate(e.Out, total, e.logf)
+	f, fresh, err := preallocate(e.Out, total, e.logf)
 	res := Result{File: p.File.Path, Out: e.Out, Size: total, Segments: n, Failed: map[int64]string{}, Missing: []int64{}}
 	if err != nil {
 		res.Failed[-1] = err.Error()
@@ -438,6 +451,19 @@ func (e *Engine) Run() Result {
 	}
 	defer f.Close()
 	e.logf("preallocated %.2f GiB sparse file in %.1fs: %s", float64(total)/(1<<30), time.Since(t0).Seconds(), e.Out)
+	if fresh && e.bitmap.Done() > 0 {
+		e.logf("resume: the file was gone or not its full size, so it starts again")
+		e.bitmap.Reset()
+	}
+	// the checkpoint is on disk for as long as the file is unfinished: a full-size file
+	// without one beside it is a finished file (the job's "already on disk" check)
+	_ = e.bitmap.Save()
+	done0 := e.bitmap.Done()
+	var doneBytes int64
+	if done0 > 0 {
+		doneBytes = p.Index.DoneBytes(p, e.bitmap.IsDone, done0)
+		e.logf("resume: %d segments already on disk (%.2f GiB)", done0, float64(doneBytes)/(1<<30))
+	}
 	st := NewStats(total, doneBytes)
 	e.stats.Store(st)
 	e.queue = &workQueue{bm: e.bitmap}
@@ -478,6 +504,7 @@ func (e *Engine) Run() Result {
 	for k, v := range e.failed {
 		res.Failed[k] = v
 	}
+	res.WriteErr = e.writeErr
 	el := time.Since(st.Start).Seconds()
 	res.ElapsedS = float64(int(el*10)) / 10
 	res.AvgMiBps = float64(int(float64(st.Bytes()-doneBytes)/(1<<20)/max(el, 1e-9)*100)) / 100
@@ -536,24 +563,25 @@ func fmtETA(s float64) string {
 
 // preallocate opens (or creates) the output at its full size without writing it: a
 // sparse file on NTFS (set sparse, then set the end of file) and on Linux filesystems.
-func preallocate(path string, total int64, logf func(string, ...any)) (*os.File, error) {
+// fresh: the file wasn't there at its full size, so nothing in it is from before.
+func preallocate(path string, total int64, logf func(string, ...any)) (f *os.File, fresh bool, err error) {
 	st, err := os.Stat(path)
 	exists := err == nil
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	f, err = os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if exists && (!st.Mode().IsRegular() || st.Size() == total) {
-		return f, nil
+		return f, false, nil
 	}
 	if err := setSparse(f); err != nil {
 		logf("note: filesystem refused the sparse attribute (%v); extends may zero-fill", err)
 	}
 	if err := f.Truncate(total); err != nil {
 		f.Close()
-		return nil, err
+		return nil, false, err
 	}
-	return f, nil
+	return f, true, nil
 }
 
 // Stopped reports whether Stop was called.

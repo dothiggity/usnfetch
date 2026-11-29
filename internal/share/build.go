@@ -293,7 +293,9 @@ func BuildIndex(m Manifest, key []byte, path string, o BuildOpts) (string, error
 	} else {
 		ci := m.Map("core_index")
 		parts, _ := ci["parts"].([]any)
+		where := "in the manifest"
 		if len(parts) == 0 {
+			where = "fetched via the locator"
 			if loc, _ := ci["parts_locator"].(map[string]any); loc != nil {
 				lp, _ := loc["parts"].([]any)
 				blob, err := pool.fetchWhole(lp)
@@ -317,16 +319,18 @@ func BuildIndex(m Manifest, key []byte, path string, o BuildOpts) (string, error
 					v = mm["parts"]
 				}
 				parts, _ = v.([]any)
-				if root := str(m.Map("sig")["core_index_root"]); root != "" {
-					h := sha256.Sum256(corePartsBytes(parts))
-					if hex.EncodeToString(h[:]) != strings.ToLower(root) {
-						return "", errors.New("core-index part list fetched via the locator does not match the signed root; refusing")
-					}
-				}
 			}
 		}
 		if len(parts) == 0 {
 			return "", errors.New("manifest has no core_index parts")
+		}
+		// a tbs_version 2 signature covers only the root, so the parts have to match it,
+		// inline ones as much as fetched ones (as the official client checks them)
+		if root := str(m.Map("sig")["core_index_root"]); root != "" {
+			h := sha256.Sum256(corePartsBytes(parts))
+			if hex.EncodeToString(h[:]) != strings.ToLower(root) {
+				return "", fmt.Errorf("core-index part list %s does not match the signed root; refusing", where)
+			}
 		}
 		o.log("core index: %d part(s)", len(parts))
 		err = streamEnvelope(pool, sortedParts(parts), key, "", o, func(d *Doc) error { return b.ApplyDoc(d, 0) }, nil)
