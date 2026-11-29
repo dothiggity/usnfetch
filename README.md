@@ -92,6 +92,10 @@ its own computer.
 Behind a reverse proxy on the same computer, set the password too: if the proxy doesn't send
 `X-Forwarded-For`, every visitor looks local to usnfetch.
 
+The download, index and library folders and the 7-Zip and UnRAR paths can only be changed on
+the computer running usnfetch. On a server with no screen, use an SSH tunnel
+(`ssh -L 7979:localhost:7979 <server>`) and open `http://localhost:7979/`.
+
 On Linux, a systemd unit like this runs it as a service:
 
     [Service]

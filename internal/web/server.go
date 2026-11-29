@@ -1754,6 +1754,11 @@ func (s *Server) settingsPut(w http.ResponseWriter, r *http.Request) (any, error
 		if libs, err = libraries(v); err != nil {
 			return nil, err
 		}
+		if !isLoopback(r) { // where games go: only on this machine (guard.go)
+			if err := librariesRemote(st.Libraries, libs); err != nil {
+				return nil, err
+			}
+		}
 	}
 	var regions []string
 	if v, ok := b["regions"]; ok {
@@ -1766,20 +1771,24 @@ func (s *Server) settingsPut(w http.ResponseWriter, r *http.Request) (any, error
 			regions = append([]string{}, app.DefaultRegions...)
 		}
 	}
-	// a new download or index folder has to be one that can be made and written to (setup.go)
+	// a new download or index folder has to be one that can be made and written to (setup.go),
+	// and chosen on this machine (guard.go)
 	for _, k := range []string{"complete_dir", "index_dir"} {
 		cur := st.CompleteDir
 		if k == "index_dir" {
 			cur = st.IndexDir
 		}
-		if v, ok := b[k]; ok {
-			if p := strings.TrimSpace(str(v)); p != cur && p != "" {
-				if c := folderCheck(p); c["ok"] != true {
-					return nil, fail(400, str(c["error"]), "bad_folder")
-				}
-			} else if p == "" && k == "complete_dir" {
-				return nil, fail(400, "choose a download folder", "bad_folder")
+		v, ok := b[k]
+		if p := strings.TrimSpace(str(v)); !ok || sameFolder(p, cur) {
+			continue
+		} else if !isLoopback(r) {
+			return nil, folderRemote()
+		} else if p != "" {
+			if c := folderCheck(p); c["ok"] != true {
+				return nil, fail(400, str(c["error"]), "bad_folder")
 			}
+		} else if k == "complete_dir" {
+			return nil, fail(400, "choose a download folder", "bad_folder")
 		}
 	}
 	// the 7-Zip and UnRAR paths pick a program to run: only on this machine, only those (guard.go)

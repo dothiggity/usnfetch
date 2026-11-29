@@ -43,6 +43,10 @@ func (s *Server) setupRoutes() {
 		if dirs["complete_dir"] == "" {
 			dirs["complete_dir"] = st.CompleteDir
 		}
+		// from another computer, setup finishes with the folders there are (guard.go)
+		if !isLoopback(r) && (!sameFolder(dirs["complete_dir"], st.CompleteDir) || !sameFolder(dirs["index_dir"], st.IndexDir)) {
+			return nil, folderRemote()
+		}
 		for key, p := range dirs {
 			if p == "" { // index_dir: the default under the data folder
 				continue

@@ -176,6 +176,70 @@ func TestToolPaths(t *testing.T) {
 	}
 }
 
+// The folders downloads go to change only on this machine: from another computer a share's
+// files could otherwise be put in a Startup folder.
+func TestFoldersOnlyHere(t *testing.T) {
+	s := testServer(t)
+	s.M.Settings.Web.PasswordHash = HashPassword("a long password")
+	ck := &http.Cookie{Name: cookieName, Value: s.makeSession()}
+	send := func(method, path, body string, remote bool) (int, string) {
+		st, code, _ := s.do(t, call{method: method, path: path, body: body, ctype: "application/json", remote: remote, cookie: ck})
+		return st, code
+	}
+	q := func(p string) string { b, _ := json.Marshal(p); return string(b) }
+	dl, elsewhere := s.M.Settings.CompleteDir, t.TempDir()
+	startup := filepath.Join(t.TempDir(), "Startup")
+	for _, body := range []string{`{"complete_dir": ` + q(startup) + `}`, `{"index_dir": ` + q(startup) + `}`} {
+		if st, code := send("PUT", "/api/settings", body, true); st != 403 || code != "folder_remote" {
+			t.Errorf("%s from another computer: %d %q", body, st, code)
+		}
+	}
+	if s.M.Settings.CompleteDir != dl || s.M.Settings.IndexDir != "" {
+		t.Fatalf("changed anyway: %q %q", s.M.Settings.CompleteDir, s.M.Settings.IndexDir)
+	}
+	// the page sends what's there with each change: the same folder is fine (with a slash at the end too)
+	if st, code := send("PUT", "/api/settings", `{"complete_dir": `+q(dl+string(filepath.Separator))+`, "index_dir": "", "verify": false}`, true); st != 200 || s.M.Settings.Verify {
+		t.Errorf("unchanged folders from another computer: %d %q", st, code)
+	}
+	if st, code := send("PUT", "/api/settings", `{"complete_dir": `+q(elsewhere)+`}`, false); st != 200 || s.M.Settings.CompleteDir != elsewhere {
+		t.Errorf("on this machine: %d %q, %q", st, code, s.M.Settings.CompleteDir)
+	}
+
+	// libraries: added and moved here; renamed, given a reload address or removed from anywhere
+	lib := func(id, kind, path, name string) string {
+		return `{"id": "` + id + `", "kind": "` + kind + `", "name": "` + name + `", "path": ` + q(path) + `, "data": "", "refresh": ""}`
+	}
+	libDir := t.TempDir()
+	if st, code := send("PUT", "/api/settings", `{"libraries": [`+lib("", "retrobat", startup, "")+`]}`, true); st != 403 || code != "folder_remote" {
+		t.Errorf("a library added from another computer: %d %q", st, code)
+	}
+	if st, code := send("PUT", "/api/settings", `{"libraries": [`+lib("", "retrobat", libDir, "")+`]}`, false); st != 200 || len(s.M.Settings.Libraries) != 1 {
+		t.Fatalf("a library added here: %d %q", st, code)
+	}
+	id := s.M.Settings.Libraries[0].ID
+	for what, body := range map[string]string{"moved": lib(id, "retrobat", startup, "RetroBat"), "another kind": lib(id, "esde", libDir, "RetroBat"),
+		"another added": lib(id, "retrobat", libDir, "RetroBat") + ", " + lib("x1", "retrobat", startup, "")} {
+		if st, code := send("PUT", "/api/settings", `{"libraries": [`+body+`]}`, true); st != 403 || code != "folder_remote" {
+			t.Errorf("library %s from another computer: %d %q", what, st, code)
+		}
+	}
+	if st, code := send("PUT", "/api/settings", `{"libraries": [`+lib(id, "retrobat", libDir, "Living room")+`]}`, true); st != 200 || s.M.Settings.Libraries[0].Name != "Living room" {
+		t.Errorf("a library renamed from another computer: %d %q", st, code)
+	}
+	if st, code := send("PUT", "/api/settings", `{"libraries": []}`, true); st != 200 || len(s.M.Settings.Libraries) != 0 {
+		t.Errorf("a library removed from another computer: %d %q", st, code)
+	}
+
+	// setup finishes from another computer with the folders there are, not others
+	s.M.Settings.Accounts = []app.AccountSetting{{ID: "a", Server: "news.example.com", Port: 563, Enabled: true}}
+	if st, code := send("POST", "/api/setup/finish", `{"complete_dir": `+q(startup)+`}`, true); st != 403 || code != "folder_remote" || s.M.Settings.SetupDone {
+		t.Errorf("setup's folders from another computer: %d %q", st, code)
+	}
+	if st, code := send("POST", "/api/setup/finish", `{"complete_dir": `+q(elsewhere)+`, "index_dir": ""}`, true); st != 200 || !s.M.Settings.SetupDone {
+		t.Errorf("setup with its folders as they are, from another computer: %d %q", st, code)
+	}
+}
+
 func TestFileType(t *testing.T) {
 	req := func(dest string) *http.Request {
 		r := httptest.NewRequest("GET", "/", nil)

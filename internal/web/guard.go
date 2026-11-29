@@ -8,8 +8,11 @@ import (
 	"net/netip"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
+
+	"usnfetch/internal/app"
 )
 
 // What keeps other web pages, and the files inside a share, away from the API:
@@ -24,6 +27,10 @@ import (
 //     browser would run (web pages, XML, SVG opened as a page, scripts) come as plain text.
 //   - The 7-Zip and UnRAR paths, the one setting that picks a program to run, can only be
 //     changed on the machine itself, and only to a 7-Zip or UnRAR program.
+//   - So can the folders downloads are written to (the download and index folders, and a
+//     library's folders and kind): from anywhere else, a share's files could be put where
+//     the system runs them, such as a Startup folder. On a server with no screen, a tunnel
+//     (ssh -L) to its own port counts as the machine itself.
 
 var crossOrigin = http.NewCrossOriginProtection()
 
@@ -131,6 +138,32 @@ func sandboxFile(h http.Header, ct string) {
 	if !strings.HasPrefix(ct, "application/pdf") {
 		h.Set("Content-Security-Policy", "sandbox")
 	}
+}
+
+// folderRemote: what a change of folder from another computer gets.
+func folderRemote() *apiError {
+	return fail(403, "the folders can only be changed on the machine running usnfetch", "folder_remote")
+}
+
+// sameFolder: two settings name the same folder (older settings files may not be cleaned).
+func sameFolder(a, b string) bool {
+	return a == b || (a != "" && b != "" && filepath.Clean(a) == filepath.Clean(b))
+}
+
+// librariesRemote: a change of libraries from another computer may rename one, change its
+// reload address or remove it, but not add one or change where its games go.
+func librariesRemote(old, nw []app.Library) *apiError {
+	was := map[string]app.Library{}
+	for _, l := range old {
+		was[l.ID] = l
+	}
+	for _, l := range nw {
+		o, ok := was[l.ID]
+		if !ok || o.Kind != l.Kind || !sameFolder(o.Path, l.Path) || !sameFolder(o.Data, l.Data) {
+			return folderRemote()
+		}
+	}
+	return nil
 }
 
 // toolNames: what the 7-Zip and UnRAR paths may name.

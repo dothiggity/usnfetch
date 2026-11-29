@@ -311,6 +311,9 @@ function buildNav(active) {
 
 let lastStatus = null;
 let SESSION = {};          // /api/session: local (this browser runs on the usnfetch machine), tray_notify
+// the folders downloads go to and the 7-Zip/UnRAR paths change only on the usnfetch machine (guard.go)
+const ONLY_HERE = "Only on the machine running usnfetch";
+const hereOnly = () => (SESSION.local ? {} : { disabled: true, title: ONLY_HERE });
 let seenFinished = null;   // the newest finish time already told about (null: not polled yet)
 
 // "Show in folder": open a download's folder in Explorer (only from the machine running usnfetch)
@@ -2343,10 +2346,11 @@ const LIB_HELP = {
 function libraryDialog(l, onSave) {
   const isNew = !l;
   l = l || { kind: "retrobat", name: "", path: "", data: "", refresh: null };
-  const kind = h("select", { class: "input" }, Object.entries(LIB_KINDS).map(([v, n]) => h("option", { value: v, selected: v === l.kind }, n)));
+  // where its games go (kind and folders): only on the usnfetch machine
+  const kind = h("select", { class: "input", ...hereOnly() }, Object.entries(LIB_KINDS).map(([v, n]) => h("option", { value: v, selected: v === l.kind }, n)));
   const name = h("input", { class: "input", value: l.name, placeholder: "e.g. Living room PC" });
-  const path = h("input", { class: "input", value: l.path });
-  const data = h("input", { class: "input", value: l.data || "", placeholder: "e.g. D:\\Emulation\\tools\\downloaded_media" });
+  const path = h("input", { class: "input", value: l.path, ...hereOnly() });
+  const data = h("input", { class: "input", value: l.data || "", placeholder: "e.g. D:\\Emulation\\tools\\downloaded_media", ...hereOnly() });
   const refresh = h("input", { class: "input", value: l.refresh || "", placeholder: "none" });
   let refreshTouched = !isNew;
   refresh.addEventListener("input", () => { refreshTouched = true; });
@@ -2358,7 +2362,7 @@ function libraryDialog(l, onSave) {
   const check = async () => {
     const r = await api("/libraries/check", { body: collect(true) }).catch((e) => ({ ok: false, error: e.message }));
     if (!refreshTouched && r.default_refresh !== undefined) refresh.value = r.default_refresh;
-    if (kind.value === "esde" && !data.value.trim() && r.media_guess) data.value = r.media_guess;
+    if (kind.value === "esde" && !data.value.trim() && r.media_guess && SESSION.local) data.value = r.media_guess;
     result.className = r.ok ? (r.warn ? "note warn" : "note ok-note") : "note bad";
     result.textContent = r.ok ? (r.warn ? cap(r.warn) : `Found ${r.systems} system folder${r.systems === 1 ? "" : "s"} in ${r.roms}.`) : cap(r.error);
     return r.ok;
@@ -2503,7 +2507,7 @@ function folderPicker(start, onPick) {
     { label: "Use this folder", kind: "primary", ref: (b) => { useBtn = b; }, run: () => { if (!cur) return false; onPick(cur); } }] });
   go(start || "");
 }
-const browseBtn = (input, after) => h("button", { class: "btn", type: "button", onclick: () => folderPicker(input.value.trim(), (p) => { input.value = p; input.dispatchEvent(new Event("input")); input.dispatchEvent(new Event("change")); after && after(p); }) }, icon("folder"), "Browse…");
+const browseBtn = (input, after) => h("button", { class: "btn", type: "button", ...hereOnly(), onclick:() => folderPicker(input.value.trim(), (p) => { input.value = p; input.dispatchEvent(new Event("input")); input.dispatchEvent(new Event("change")); after && after(p); }) }, icon("folder"), "Browse…");
 
 // how shares get into usnfetch: the setup's last step and the empty catalog
 let pendingCatalogAction = null;   // "import" | "link": opened by the catalog once it is shown
@@ -2605,15 +2609,15 @@ async function pageSetup(parts) {
   }
 
   if (step === "folders") {
-    const dl = h("input", { class: "input", value: info.complete_dir || "" });
-    const ix = h("input", { class: "input", value: info.index_dir || "" });
+    const dl = h("input", { class: "input", value: info.complete_dir || "", ...hereOnly() });
+    const ix = h("input", { class: "input", value: info.index_dir || "", ...hereOnly() });
     const dlState = h("div", { class: "fstate" }), ixState = h("div", { class: "fstate" });
     const finish = h("button", { class: "btn primary" }, "Finish setup");
     const check = async (input, out, optional) => {
       const v = input.value.trim();
       if (!v && optional) { out.className = "fstate"; out.textContent = "Empty: kept in the data folder, " + info.index_dir_default; return true; }
       const r = await checkFolder(v);
-      folderNote(out, r, optional ? null : (p) => { input.value = p; check(input, out); });
+      folderNote(out, r, optional || !SESSION.local ? null : (p) => { input.value = p; check(input, out); });
       return r.ok;
     };
     let t1 = null, t2 = null;
@@ -2629,6 +2633,7 @@ async function pageSetup(parts) {
       } catch (e) { fail(e); } finally { finish.disabled = false; }
     };
     put(card, h("div", { class: "body" }, h("h2", {}, "Folders"),
+      SESSION.local ? null : h("div", { class: "note" }, "Folders can only be changed on the machine running usnfetch. Finish with these, and change them there later in Settings if you need to."),
       h("div", { class: "form" }, h("label", { class: "k" }, "Download folder"), h("div", {}, h("div", { class: "inline nowrap-row" }, dl, browseBtn(dl)), dlState),
         h("div", { class: "help" }, "Each download gets a folder of its own in here, named after the share. Shares can be very large, so pick a drive with room.")),
       info.data_dir ? h("div", { class: "form" }, h("label", { class: "k" }, "Data folder"), dataFolderPath(info.data_dir),
@@ -2705,16 +2710,16 @@ async function pageSettings() {
     accBody, h("div", { class: "help" + (s.accounts.length > 1 ? "" : " adv"), style: { marginTop: "10px" } }, h("b", {}, "Priority: "), PRIORITY_HELP));
 
   // downloads
-  const d = { complete_dir: h("input", { class: "input", value: s.complete_dir }),
+  const d = { complete_dir: h("input", { class: "input", value: s.complete_dir, ...hereOnly() }),
     missing_retries: h("input", { class: "input", type: "number", min: 0, max: 10, value: s.missing_retries, style: { width: "110px" } }),
     max_parallel_jobs: h("input", { class: "input", type: "number", min: 1, max: 8, value: s.max_parallel_jobs, style: { width: "110px" } }),
     stream_connections: h("input", { class: "input", type: "number", min: 1, max: 64, value: s.stream_connections, style: { width: "110px" } }),
     min_free_gb: h("input", { class: "input", type: "number", min: 0, max: 10000, value: s.min_free_gb ?? 5, style: { width: "110px" } }),
     index_cache_gb: h("input", { class: "input", type: "number", min: 0, max: 10000, value: s.index_cache_gb ?? 20, style: { width: "110px" } }),
-    index_dir: h("input", { class: "input", value: s.index_dir || "", placeholder: "empty: index_cache in the data folder" }),
+    index_dir: h("input", { class: "input", value: s.index_dir || "", placeholder: "empty: index_cache in the data folder", ...hereOnly() }),
     // they pick a program to run, so only the machine running usnfetch can change them
-    sevenzip_path: h("input", { class: "input", value: s.sevenzip_path || "", placeholder: "empty: found by itself", disabled: !SESSION.local, title: SESSION.local ? null : "Only on the machine running usnfetch" }),
-    unrar_path: h("input", { class: "input", value: s.unrar_path || "", placeholder: "empty: found by itself", disabled: !SESSION.local, title: SESSION.local ? null : "Only on the machine running usnfetch" }) };
+    sevenzip_path: h("input", { class: "input", value: s.sevenzip_path || "", placeholder: "empty: found by itself", ...hereOnly() }),
+    unrar_path: h("input", { class: "input", value: s.unrar_path || "", placeholder: "empty: found by itself", ...hereOnly() }) };
   const sws = { verify: sw(s.verify), extract: sw(s.extract), delete_archives: sw(s.delete_archives), extract_standalone: sw(s.extract_standalone), notify: sw(s.notify) };
   const toolLine = () => h("div", { class: "help tool" });
   const tools = { sevenzip_path: toolLine(), unrar_path: toolLine() };
@@ -2736,13 +2741,13 @@ async function pageSettings() {
   // the download folder is checked as it's typed: whether it can be used, and how much room it has
   const dlState = h("div", { class: "fstate" });
   let dlT = null;
-  const checkDl = async () => folderNote(dlState, await checkFolder(d.complete_dir.value.trim()), (p) => { d.complete_dir.value = p; d.complete_dir.dispatchEvent(new Event("change")); checkDl(); });
+  const checkDl = async () => folderNote(dlState, await checkFolder(d.complete_dir.value.trim()), SESSION.local ? (p) => { d.complete_dir.value = p; d.complete_dir.dispatchEvent(new Event("change")); checkDl(); } : null);
   d.complete_dir.addEventListener("input", () => { clearTimeout(dlT); dlT = setTimeout(checkDl, 400); });
   checkDl();
   const downloads = panel("downloads", "download", "Downloads", null,
     h("div", { class: "form" },
       h("label", { class: "k" }, "Download folder"), h("div", {}, h("div", { class: "inline nowrap-row" }, d.complete_dir, browseBtn(d.complete_dir)), dlState),
-      h("div", { class: "help" }, "Each download gets a folder of its own in here, named after the share."),
+      h("div", { class: "help" }, "Each download gets a folder of its own in here, named after the share." + (SESSION.local ? "" : " It can only be changed on the machine running usnfetch.")),
       ...field("Extract archives", sws.extract[1], "RAR archives and multi-part sets (.z01, .zip.001, .7z.001). Each download can choose otherwise when you queue it."),
       ...field("Also single .zip / .7z", sws.extract_standalone[1], "Off keeps them zipped: ROM, BIOS and asset packs are meant to stay that way."),
       ...field("Delete archives after", sws.delete_archives[1], "Only for sets that extracted cleanly."),
@@ -2785,7 +2790,7 @@ async function pageSettings() {
               } }, icon("trash"))))))))
       : h("div", { class: "muted" }, "None yet. Add the RetroBat, Batocera, ES-DE or LaunchBox you play on, and downloads can go straight into it: each game into its system's folder, BIOS files into its BIOS folder."));
   }
-  const libraries = panel("libraries", "folder", "Libraries", h("button", { class: "btn", onclick: () => libraryDialog(null, (x) => saveLibs([...s.libraries, x])) }, icon("plus"), "Add library"), libBody);
+  const libraries = panel("libraries", "folder", "Libraries", h("button", { class: "btn", ...hereOnly(), onclick: () => libraryDialog(null, (x) => saveLibs([...s.libraries, x])) }, icon("plus"), "Add library"), libBody);
   renderLibs();
 
   // web access
