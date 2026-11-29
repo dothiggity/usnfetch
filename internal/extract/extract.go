@@ -464,10 +464,16 @@ func FindTools(sevenZip, unrar string) (string, string) { return find7z(sevenZip
 // run starts tool with stdin on the null device and no console window, waits, and
 // returns its exit code plus the tail Python's error messages show:
 // (stderr or stdout).strip()[-400:].
-func run(tool string, args ...string) (int, string, error) {
+func run(tool string, args ...string) (int, string, error) { return runIn(tool, "", args...) }
+
+// runIn: run with input on stdin ("" = none).
+func runIn(tool, input string, args ...string) (int, string, error) {
 	cmd := exec.Command(tool, args...)
 	if errors.Is(cmd.Err, exec.ErrDot) {
 		cmd.Err = nil // a configured bare name that exists in the current directory
+	}
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
 	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -504,15 +510,29 @@ func outputTail(raw string) string {
 	return s
 }
 
+// promptPassword: a password Windows can't hand to 7-Zip or UnRAR on the command line. Both
+// read their command line themselves with no escape for ", and a trailing \ is doubled once
+// an argument with a space in it is quoted. Those go to the tools' password prompt on stdin
+// instead, which both read the same way (checked with 7-Zip 26 and UnRAR 7.13).
+func promptPassword(pw string) bool {
+	return runtime.GOOS == "windows" && (strings.Contains(pw, `"`) || (strings.ContainsAny(pw, " \t") && strings.HasSuffix(pw, `\`)))
+}
+
 // extractSet extracts one set next to its first volume and returns the tool's name.
 func extractSet(s *archiveSet, password, sevenZip, unrar string) (string, error) {
 	outDir := pyDirname(s.first)
+	in := ""
+	if promptPassword(password) {
+		in = password + "\r\n"
+	}
 	if s.kind == "rar" && unrar != "" {
 		pw := "-p-"
-		if password != "" {
+		if in != "" {
+			pw = "-p" // ask for it: it comes on stdin
+		} else if password != "" {
 			pw = "-p" + password
 		}
-		code, tail, err := run(unrar, "x", "-o+", "-y", "-idq", pw, s.first, outDir+string(os.PathSeparator))
+		code, tail, err := runIn(unrar, in, "x", "-o+", "-y", "-idq", pw, s.first, outDir+string(os.PathSeparator))
 		if err != nil {
 			return "", fmt.Errorf("UnRAR could not be started: %v", err)
 		}
@@ -525,11 +545,11 @@ func extractSet(s *archiveSet, password, sevenZip, unrar string) (string, error)
 		return "", errors.New("no extractor found: install 7-Zip (or WinRAR for .rar) or set the path in Settings")
 	}
 	args := []string{"x"}
-	if password != "" {
-		args = append(args, "-p"+password)
+	if password != "" && in == "" {
+		args = append(args, "-p"+password) // (no -p at all: an encrypted archive asks for it, on stdin)
 	}
 	args = append(args, "-y", "-aoa", "-bd", "-o"+outDir, s.first)
-	code, tail, err := run(sevenZip, args...)
+	code, tail, err := runIn(sevenZip, in, args...)
 	if err != nil {
 		return "", fmt.Errorf("7-Zip could not be started: %v", err)
 	}

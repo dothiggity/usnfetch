@@ -22,9 +22,13 @@ import (
 func (s *Server) setupRoutes() {
 	s.api("GET /api/setup", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		st := s.M.Settings
-		return map[string]any{"setup_done": st.SetupDone, "accounts": s.settingsView()["accounts"],
+		v := map[string]any{"setup_done": st.SetupDone, "accounts": s.settingsView()["accounts"],
 			"complete_dir": st.CompleteDir, "index_dir": st.IndexDir, "index_dir_default": filepath.Join(s.M.DataDir, "index_cache"),
-			"sab_ini": app.SabIniDefault(), "data_dir": s.M.DataDir, "data_from": s.DataFrom}, nil
+			"sab_ini": app.SabIniDefault()}
+		for k, x := range s.dataFolder() {
+			v[k] = x
+		}
+		return v, nil
 	})
 	s.api("POST /api/setup/folder", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		return folderCheck(str(body(r)["path"])), nil

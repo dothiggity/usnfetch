@@ -87,7 +87,12 @@ func (b *Bitmap) Save() error {
 	return b.Flush()
 }
 
-func (b *Bitmap) Flush() error {
+func (b *Bitmap) Flush() error { return b.FlushAfter(nil) }
+
+// FlushAfter writes the checkpoint as it was before sync (the output file's Sync) ran: a
+// segment marked while sync was writing the file out may not be on the disk yet, so it waits
+// for the next checkpoint. A crash then never leaves a hole marked done.
+func (b *Bitmap) FlushAfter(sync func() error) error {
 	b.mu.Lock()
 	if !b.dirty {
 		b.mu.Unlock()
@@ -96,6 +101,14 @@ func (b *Bitmap) Flush() error {
 	data := append([]byte(nil), b.bits...)
 	b.dirty = false
 	b.mu.Unlock()
+	if sync != nil {
+		if err := sync(); err != nil {
+			b.mu.Lock()
+			b.dirty = true
+			b.mu.Unlock()
+			return err
+		}
+	}
 	var buf bytes.Buffer
 	buf.Write(bitmapMagic)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(b.ident)))
@@ -203,8 +216,40 @@ type Result struct {
 	Complete bool             `json:"complete"`
 	SHA256OK *bool            `json:"sha256_ok,omitempty"`
 	SHA256   string           `json:"sha256,omitempty"`
-	WriteErr string           `json:"write_error,omitempty"` // writing the file failed (a full disk, say): the engine stopped
+	Fatal    string           `json:"fatal,omitempty"` // why the engine stopped itself (a full disk, the provider turning it away)
 }
+
+// refusals: how long the provider has turned every connection away with nothing fetched
+// meanwhile. Providers say no for a moment when too many connections are open; one that keeps
+// at it for refusedFor has turned the account down (it expired, say), and the download stops
+// with that reason instead of trying again for ever.
+type refusals struct {
+	mu       sync.Mutex
+	since    time.Time    // the first refusal since the last fetch that worked (zero: none)
+	lastGood atomic.Int64 // UnixNano of the last fetch that worked
+}
+
+var refusedFor = 5 * time.Minute
+
+func (r *refusals) good() { r.lastGood.Store(time.Now().UnixNano()) }
+
+// refused notes err; true when it's a refusal and they have gone on for refusedFor.
+func (r *refusals) refused(err error) bool {
+	if !nntp.Refused(err) {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if r.since.IsZero() || r.lastGood.Load() > r.since.UnixNano() {
+		r.since = now
+	}
+	return now.Sub(r.since) >= refusedFor
+}
+
+// oddReplies: an article the server answers oddly (not "here it is", not "no such article")
+// is asked for again a few times, then counts as failed.
+const oddReplies = 3
 
 // Engine downloads one segmented file: every segment fetched by Message-ID over the
 // pool's connections, decrypted, and written once at its final offset; a bitmap
@@ -227,7 +272,9 @@ type Engine struct {
 	mu             sync.Mutex
 	missing        []int64
 	failed         map[int64]string
-	writeErr       string // the first write that failed (under mu)
+	fatal          string        // why it stopped itself (under mu)
+	odd            map[int64]int // odd replies per segment (under mu)
+	turned         refusals
 	queue          *workQueue
 }
 
@@ -246,7 +293,7 @@ func NewEngine(plan *share.Plan, out string, pool *Pool, log func(string)) (*Eng
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%s", plan.File.FileID, plan.File.Size, first)))
 	e := &Engine{Plan: plan, Out: out, Pool: pool, Log: log, MissingRetries: 3, RetryWait: 60 * time.Second,
-		ProgressEvery: 2 * time.Second, aead: aead, stop: make(chan struct{}), failed: map[int64]string{}}
+		ProgressEvery: 2 * time.Second, aead: aead, stop: make(chan struct{}), failed: map[int64]string{}, odd: map[int64]int{}}
 	e.bitmap = LoadBitmap(out+".usnfetch", plan.Count, hex.EncodeToString(sum[:]))
 	e.phase.Store("starting")
 	return e, nil
@@ -330,6 +377,10 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 				conn = nil
 				st.Errors.Add(1)
 				e.queue.put(i)
+				if e.turned.refused(err) {
+					e.giveUp("the provider keeps turning the connection away: " + err.Error())
+					return
+				}
 				if st.Errors.Load()%50 == 1 {
 					e.logf("worker %d: %v (reconnecting)", id, err)
 				}
@@ -343,7 +394,19 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 			continue
 		}
 		data, err := FetchAndDecrypt(conn, seg, e.aead, true)
-		if err != nil && !IsArticleErr(err) { // connection trouble: drop it, put the segment back, back off
+		var odd *nntp.ReplyError
+		if errors.As(err, &odd) {
+			e.mu.Lock()
+			e.odd[i]++
+			again := e.odd[i] < oddReplies
+			e.mu.Unlock()
+			if again { // the connection is still in step: ask again after a pause
+				e.queue.put(i)
+				e.sleep(backoff)
+				backoff = min(backoff*2, 30*time.Second)
+				continue
+			}
+		} else if err != nil && !IsArticleErr(err) { // connection trouble: drop it, put the segment back, back off
 			st.Errors.Add(1)
 			e.queue.put(i)
 			conn.Close()
@@ -358,7 +421,7 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 		backoff = time.Second
 		if err != nil { // absent or corrupt on every copy here: another provider may have it intact
 			if len(e.Pool.Accounts.Backup) > 0 {
-				data = e.Pool.BackupFetch(seg, e.aead, true)
+				data = e.Pool.BackupFetch(seg, e.aead, true, e.stop)
 			}
 			if data == nil {
 				e.mu.Lock()
@@ -376,20 +439,29 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 		if _, err := f.WriteAt(data, seg.Offset); err != nil {
 			e.mu.Lock()
 			e.failed[i] = "write: " + err.Error()
-			if e.writeErr == "" {
-				e.writeErr = err.Error()
-			}
 			e.mu.Unlock()
-			e.Stop()
+			e.giveUp("can't write the file: " + err.Error())
 			return
 		}
 		e.bitmap.Mark(i)
+		e.turned.good()
 		st.Add(int64(len(data)))
 		if conn.Yield() { // a preview or a check is waiting for a connection: give this one back
 			conn.Close()
 			conn = nil
 		}
 	}
+}
+
+// giveUp stops the engine for a reason that would stop every later segment too.
+func (e *Engine) giveUp(why string) {
+	e.mu.Lock()
+	if e.fatal == "" {
+		e.fatal = why
+	}
+	e.mu.Unlock()
+	e.logf("stopping: %s", why)
+	e.Stop()
 }
 
 func (e *Engine) sleep(d time.Duration) {
@@ -418,8 +490,7 @@ func (e *Engine) runWorkers(f *os.File, n int, st *Stats) {
 		case <-done:
 			return
 		case <-flush.C:
-			_ = f.Sync()
-			_ = e.bitmap.Flush()
+			_ = e.bitmap.FlushAfter(f.Sync)
 		case <-prog.C:
 			r := st.Rate()
 			eta := "--:--"
@@ -477,8 +548,7 @@ func (e *Engine) Run() Result {
 	if nconn > 0 {
 		e.runWorkers(f, nconn, st)
 	}
-	_ = f.Sync()
-	_ = e.bitmap.Flush()
+	_ = e.bitmap.FlushAfter(f.Sync)
 	for round := 1; len(e.missing) > 0 && round <= e.MissingRetries && !e.stopped(); round++ {
 		idxs := uniq(e.missing)
 		e.missing = nil
@@ -496,15 +566,14 @@ func (e *Engine) Run() Result {
 		e.phase.Store("retrying missing")
 		e.queue.put(idxs...)
 		e.runWorkers(f, min(8, len(idxs)), st)
-		_ = f.Sync()
-		_ = e.bitmap.Flush()
+		_ = e.bitmap.FlushAfter(f.Sync)
 	}
 	res.Done = e.bitmap.Done()
 	res.Missing = uniq(e.missing)
 	for k, v := range e.failed {
 		res.Failed[k] = v
 	}
-	res.WriteErr = e.writeErr
+	res.Fatal = e.fatal
 	el := time.Since(st.Start).Seconds()
 	res.ElapsedS = float64(int(el*10)) / 10
 	res.AvgMiBps = float64(int(float64(st.Bytes()-doneBytes)/(1<<20)/max(el, 1e-9)*100)) / 100

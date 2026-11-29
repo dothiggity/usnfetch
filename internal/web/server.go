@@ -52,8 +52,9 @@ type Server struct {
 	Static  fs.FS
 	DevDir  string // serve the UI from this folder instead (design iteration)
 	Restart func() // set when usnfetch can restart itself (tray mode); nil otherwise
-	// DataFrom: what chose the data folder (flag, env, portable, beside, default), for Settings
-	DataFrom string
+	// DataFrom: what chose the data folder (flag, env, portable, beside, default, exe), for Settings;
+	// DataUsual: the per-user folder it would be in by default ("" when there isn't one)
+	DataFrom, DataUsual string
 
 	cache     *engine.SegmentCache
 	smu       sync.Mutex
@@ -89,7 +90,12 @@ type session struct {
 	password string               // the share password it was opened with (to fetch the full index later)
 	meter    *share.Meter         // while its index is fetched: how far (progressJSON)
 	out      func(string)         // the app's log (the System page): every line goes there too
+	closed   chan struct{}        // closed by closeSession: an index still being fetched for it is given up
+	once     sync.Once
 }
+
+// gone: the channel a fetch for this session stops on (nil, never, for one made without it).
+func (s *session) gone() <-chan struct{} { return s.closed }
 
 var progressRE = regexp.MustCompile(`\((\d+)%\)`)
 
@@ -264,7 +270,14 @@ func strList(v any) []string {
 	return out
 }
 
+// isLoopback: the request comes from this computer. One a proxy passed on says who it's for
+// (X-Forwarded-For and the like): that's someone else, whatever address the proxy has.
 func isLoopback(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "Forwarded", "X-Real-Ip", "X-Forwarded-Host"} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -439,7 +452,7 @@ func (s *Server) openShare(link, title, password string) (*session, error) {
 			title = str(info["name"])
 		}
 	}
-	ss := &session{ID: id, Link: link, Title: title, State: "loading", LastUsed: time.Now(), password: password, out: s.M.Log}
+	ss := &session{ID: id, Link: link, Title: title, State: "loading", LastUsed: time.Now(), password: password, out: s.M.Log, closed: make(chan struct{})}
 	s.sessions[id] = ss
 	s.smu.Unlock()
 	go s.loadShare(ss, password)
@@ -462,7 +475,7 @@ func (s *Server) loadShare(ss *session, password string) {
 		return
 	}
 	// browsing: a saved file list will do; downloads, previews and checks fetch the rest (fullindex.go)
-	ix, err := share.LoadShare(ss.Link, share.LoadOpts{Accounts: accts.All(), Password: password, IndexDir: s.M.IndexDir(), Log: ss.log, ListOK: true,
+	ix, err := share.LoadShare(ss.Link, share.LoadOpts{Accounts: accts.All(), Password: password, IndexDir: s.M.IndexDir(), Log: ss.log, ListOK: true, Stop: ss.gone(),
 		Meter: ss.measure()})
 	ss.measured()
 	if err != nil {
@@ -577,6 +590,9 @@ func (s *Server) memoryReport() map[string]any {
 
 func (s *Server) closeSession(ss *session) { // s.smu held
 	delete(s.sessions, ss.ID)
+	if ss.closed != nil {
+		ss.once.Do(func() { close(ss.closed) })
+	}
 	ss.mu.Lock()
 	ix := ss.Index
 	ss.Index = nil
@@ -594,7 +610,9 @@ func (s *Server) janitor() {
 		s.smu.Lock()
 		for _, ss := range s.sessions {
 			ss.mu.Lock()
-			idle := time.Since(ss.LastUsed) > idleClose && !ss.Checking && !ss.Fetching
+			// (not while it loads: closing it gives the index fetch up, and that fetch is saved
+			// for next time; it closes once it's ready and still unused)
+			idle := time.Since(ss.LastUsed) > idleClose && !ss.Checking && !ss.Fetching && ss.State != "loading"
 			ss.mu.Unlock()
 			if idle {
 				s.closeSession(ss)
@@ -1033,6 +1051,9 @@ func (s *Server) routes() {
 		if nw != "" {
 			web.PasswordHash = HashPassword(nw)
 		}
+		// a new key for the sessions: every other browser logged in with the old password (or a
+		// cookie taken from one) logs in again; this one gets a new cookie below
+		web.Secret = app.RandomID(32)
 		if err := s.M.SaveSettings(); err != nil {
 			return nil, err
 		}
@@ -1046,6 +1067,10 @@ func (s *Server) routes() {
 func (s *Server) static(name string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := path.Base(name)
+		if strings.ContainsAny(name, `\/:`) || name == ".." || name == "." { // one file of the UI's own, never a path (..\ on Windows)
+			http.NotFound(w, r)
+			return
+		}
 		var data []byte
 		var err error
 		if s.DevDir != "" {
@@ -1065,16 +1090,31 @@ func (s *Server) static(name string) http.HandlerFunc {
 	}
 }
 
+// dataFolder: the data folder, what chose it and what the help about it needs to say (the
+// program's own name, usnfetch.exe on Windows only; the usual folder; whether the share
+// indexes are kept somewhere else).
+func (s *Server) dataFolder() map[string]any {
+	prog := "usnfetch"
+	if exe, err := os.Executable(); err == nil {
+		prog = filepath.Base(exe)
+	}
+	return map[string]any{"data_dir": s.M.DataDir, "data_from": s.DataFrom, "data_usual": s.DataUsual, "program": prog,
+		"index_elsewhere": s.M.Settings.IndexDir != ""}
+}
+
 func (s *Server) status(w http.ResponseWriter, r *http.Request) (any, error) {
 	q := s.M.Queue()
 	accounts := ""
 	if a, err := s.M.Accounts(); err == nil {
 		accounts = a.Describe()
 	}
-	running, speed := 0, 0.0
+	running, paused, speed := 0, 0, 0.0
 	for _, j := range q {
 		if j.State == "planning" || j.State == "downloading" || j.State == "extracting" || j.State == "stopping" {
 			running++
+		}
+		if j.State == "paused" {
+			paused++
 		}
 		speed += j.Rate
 	}
@@ -1133,8 +1173,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	return map[string]any{"version": s.Version, "accounts": accounts, "needs_setup": accounts == "", "disk": disk, "active": len(q), "throttle": s.M.Throttle(), "setup_done": s.M.Settings.SetupDone,
 		"transfer": transfer, "can_restart": s.Restart != nil, "recent": recent,
-		"running": running, "speed": speed, "open_shares": open, "opening": opening, "runtime": runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
-		"python": runtime.Version(), "data_dir": s.M.DataDir}, nil
+		"running": running, "paused": paused, "speed": speed, "open_shares": open, "opening": opening, "runtime": runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
+		"python": runtime.Version(), "data_dir": s.M.DataDir, "index_where": s.M.IndexDir(), "index_elsewhere": s.M.Settings.IndexDir != ""}, nil
 }
 
 // cover is how much of a share its jobs have downloaded between them.
@@ -1694,7 +1734,9 @@ func (s *Server) settingsView() map[string]any {
 	m["accounts"] = accts
 	m["web"] = map[string]any{"host": st.Web.Host, "port": st.Web.Port, "has_password": st.Web.PasswordHash != ""}
 	m["sab_ini"] = app.SabIniDefault()
-	m["data_dir"], m["data_from"] = s.M.DataDir, s.DataFrom // shown in Settings (read only: set when usnfetch starts)
+	for k, v := range s.dataFolder() { // shown in Settings (read only: set when usnfetch starts)
+		m[k] = v
+	}
 	sz, ur := extract.FindTools(st.SevenZipPath, st.UnrarPath)
 	m["tools"] = map[string]any{"sevenzip": sz, "unrar": ur} // what extraction would use ("" = not found)
 	def := app.DefaultSettings()                             // advanced mode shows a setting changed from these

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -91,6 +92,7 @@ type Job struct {
 	prefixes    []string
 	pauseStop   bool         // stopped by a pause: goes back to the queue
 	holdStop    bool         // paused on its own: waits in the queue, as "paused", until resumed
+	userStop    bool         // stopped with Stop: ends "stopped", whatever paused it before or quits after
 	moved       int64        // bytes its finished tasks moved this run (setTask): its speed goes by these
 	seen        []byteSample // what it had moved, as it's looked at while downloading (jobRate)
 	meter       *share.Meter // fetching the share's index (before planning): how far
@@ -373,6 +375,9 @@ func NewManager(dataDir string, start bool) (*Manager, error) {
 		return nil, err
 	}
 	m.Settings = s
+	if s.Recovered != "" {
+		m.Log("settings: " + s.Recovered)
+	}
 	var reset *ResetOptions // asked for in System → Reset: done now, before anything opens the files
 	var resetErr error
 	oldIndexDir := m.IndexDir()
@@ -659,6 +664,7 @@ func (m *Manager) Stop(id string) bool {
 	switch {
 	case runningStates[j.State]:
 		j.cancel.Store(true)
+		j.userStop, j.pauseStop, j.holdStop = true, false, false // not back to the queue when a pause ends
 		if j.task != nil {
 			j.task.Stop()
 		}
@@ -775,7 +781,11 @@ func (m *Manager) Delete(id string, removeFiles bool) bool {
 func (m *Manager) inDownloads(dir string) bool {
 	root, _ := filepath.Abs(m.Settings.CompleteDir)
 	d, _ := filepath.Abs(dir)
-	return strings.HasPrefix(strings.ToLower(d), strings.ToLower(root)+string(os.PathSeparator))
+	prefix := strings.ToLower(root)
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) { // a drive's root (E:\) has its own
+		prefix += string(os.PathSeparator)
+	}
+	return len(d) > len(prefix) && strings.HasPrefix(strings.ToLower(d), prefix)
 }
 
 func (m *Manager) removeDir(j *Job) {
@@ -844,6 +854,18 @@ func (m *Manager) Shutdown(timeout time.Duration) {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	for _, j := range running { // still winding down when time ran out: saved as what was asked of it
+		j.mu.Lock()
+		if runningStates[j.State] {
+			switch {
+			case j.userStop:
+				j.State, j.Detail = "stopped", "stopped (resumable)"
+			case j.holdStop:
+				j.State, j.Detail = "paused", "paused"
+			}
+		}
+		j.mu.Unlock()
 	}
 	m.SaveState()
 	m.Store.Close()
@@ -934,7 +956,12 @@ func (m *Manager) scheduler() {
 func (m *Manager) finish(j *Job, state, detail string) {
 	j.mu.Lock()
 	if j.cancel.Load() && state != "completed" {
-		if m.shuttingDown.Load() {
+		if j.userStop && !j.deleted {
+			if state != "stopped" {
+				detail = "stopped (resumable)"
+			}
+			state = "stopped"
+		} else if m.shuttingDown.Load() {
 			state, detail = "queued", "resumes on next start"
 			if j.holdStop {
 				state, detail = "paused", "paused"
@@ -951,7 +978,7 @@ func (m *Manager) finish(j *Job, state, detail string) {
 		}
 	}
 	t := now()
-	j.pauseStop, j.holdStop = false, false
+	j.pauseStop, j.holdStop, j.userStop = false, false, false
 	j.State, j.Detail, j.Finished, j.task, j.current = state, detail, &t, nil, ""
 	deleted := j.deleted
 	j.mu.Unlock()
@@ -996,7 +1023,15 @@ func (m *Manager) run(j *Job) {
 	j.mu.Lock()
 	j.meter = meter
 	j.mu.Unlock()
-	ix, err := share.LoadShare(j.Link, share.LoadOpts{Accounts: accts.All(), Password: j.Password, IndexDir: m.IndexDir(), Log: m.Log, Meter: meter})
+	load := &loading{m: m, j: j, stop: make(chan struct{})} // Stop, Delete or quitting gives up fetching the index too
+	m.setTask(j, load)
+	j.mu.Lock()
+	if j.cancel.Load() { // stopped on its way here
+		load.Stop()
+	}
+	j.mu.Unlock()
+	ix, err := share.LoadShare(j.Link, share.LoadOpts{Accounts: accts.All(), Password: j.Password, IndexDir: m.IndexDir(), Log: m.Log, Meter: meter, Stop: load.stop})
+	m.setTask(j, nil)
 	j.mu.Lock()
 	j.meter = nil
 	j.mu.Unlock()
@@ -1131,6 +1166,25 @@ func (t *topFolder) top() string {
 	}
 	return t.first
 }
+
+// loading: a job's task while it opens its share (fetching the index, if it isn't saved).
+// Stop, Delete and quitting give the fetch up; a pause lets it finish, since the index is
+// saved and the job carries on from it (fetching a big one again would start from nothing).
+// Its Stop is called with the job's lock held, as every task's is.
+type loading struct {
+	m    *Manager
+	j    *Job
+	stop chan struct{}
+	once sync.Once
+}
+
+func (l *loading) Stop() {
+	if l.j.userStop || l.j.deleted || l.m.shuttingDown.Load() {
+		l.once.Do(func() { close(l.stop) })
+	}
+}
+
+func (l *loading) Progress() (*engine.Stats, string) { return nil, "" }
 
 func (m *Manager) setTask(j *Job, t engine.Task) {
 	j.mu.Lock()
@@ -1314,7 +1368,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	jlog := m.jobLog(j)
 	type bad struct{ name, why string }
 	var bads []bad
-	writeFailed := false // the disk refused a write (full, say): the rest would fail the same way
+	gaveUp := false // the engine stopped itself (a full disk, the provider turning it away): the rest would fail the same way
 	results := map[string]map[string]any{}
 	segN := 0
 	var segmented, whole []share.FileEntry
@@ -1372,9 +1426,9 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			markDone(f.Path)
 			j.addBytes(f.Size)
 			m.SaveState()
-		} else if res.WriteErr != "" { // the engine stopped itself: not a Stop
-			bads = append(bads, bad{rel, "can't write the file: " + res.WriteErr})
-			writeFailed = true
+		} else if res.Fatal != "" { // the engine stopped itself: not a Stop
+			bads = append(bads, bad{rel, res.Fatal})
+			gaveUp = true
 		} else if !eng.Stopped() {
 			why := "incomplete"
 			switch {
@@ -1392,7 +1446,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		}
 	}
 	var packedRes *engine.PackResult
-	if !j.cancel.Load() && !writeFailed {
+	if !j.cancel.Load() && !gaveUp {
 		var todo []share.FileEntry
 		for _, f := range whole {
 			if m.Store.IsDone(j.ID, f.Path) {
@@ -1446,7 +1500,9 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 				}
 			}
 			m.SaveState()
-			if !pf.Stopped() {
+			if r.Fatal != "" {
+				bads = append(bads, bad{fmt.Sprintf("%d small file(s)", len(wanted)-len(r.Done)), r.Fatal})
+			} else if !pf.Stopped() {
 				keys := func(mm map[string]string) []string {
 					var ks []string
 					for k := range mm {
@@ -1510,7 +1566,12 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	xr := extract.Extract(j.OutDir, m.Log, extract.Options{Password: pw, DeleteArchives: s.DeleteArchives, SevenZip: s.SevenZipPath,
 		Unrar: s.UnrarPath, Standalone: mode == ExtractAll, Only: append([]string{}, written...)})
 	j.mu.Lock()
-	j.Result["extract"] = xr
+	r := maps.Clone(j.Result) // a new map: View(true) hands the old one out to be read unlocked
+	if r == nil {
+		r = map[string]any{}
+	}
+	r["extract"] = xr
+	j.Result = r
 	j.mu.Unlock()
 	detail := fmt.Sprintf("%d file(s)", len(chosen))
 	if len(existing) > 0 {

@@ -37,6 +37,7 @@ func CheckLinks(manifests map[string][]string, accts *AccountSet, conns int, pro
 			break
 		}
 		next := 0
+		here := map[string]bool{} // answered at this account
 		var wg sync.WaitGroup
 		for w := 0; w < max(1, min(conns, a.Connections, len(open))); w++ {
 			wg.Add(1)
@@ -46,7 +47,7 @@ func CheckLinks(manifests map[string][]string, accts *AccountSet, conns int, pro
 				if err != nil {
 					mu.Lock()
 					for _, k := range open { // this worker's share of the work falls to the others
-						if _, ok := errs[k]; !ok {
+						if _, ok := errs[k]; !ok && !here[k] { // (not the links they already answered)
 							errs[k] = err
 						}
 					}
@@ -76,6 +77,7 @@ func CheckLinks(manifests map[string][]string, accts *AccountSet, conns int, pro
 						return // a connection that failed once is not trusted with the rest
 					}
 					answered[k]++
+					here[k] = true
 					delete(errs, k)
 					if found {
 						out[k] = LinkResult{Found: true}

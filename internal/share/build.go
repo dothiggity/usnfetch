@@ -79,6 +79,16 @@ type connPool struct {
 	idle  []*nntp.Conn
 	live  int    // connections out or idle
 	meter *Meter // hears of each article's bytes
+	stop  <-chan struct{}
+}
+
+func (p *connPool) stopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func newConnPool(dial func() (*nntp.Conn, error), max int) *connPool {
@@ -90,6 +100,10 @@ func newConnPool(dial func() (*nntp.Conn, error), max int) *connPool {
 func (p *connPool) get() (*nntp.Conn, error) {
 	p.mu.Lock()
 	for {
+		if p.stopped() {
+			p.mu.Unlock()
+			return nil, ErrStopped
+		}
 		if n := len(p.idle); n > 0 {
 			c := p.idle[n-1]
 			p.idle = p.idle[:n-1]
@@ -144,7 +158,9 @@ func (p *connPool) fetch(msgids []string) ([]byte, error) {
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		var c *nntp.Conn
-		if c, err = p.get(); err != nil {
+		if c, err = p.get(); errors.Is(err, ErrStopped) {
+			return nil, err
+		} else if err != nil {
 			time.Sleep(time.Duration(attempt+1) * time.Second)
 			continue
 		}
@@ -222,8 +238,12 @@ type BuildOpts struct {
 	Dial  func() (*nntp.Conn, error)
 	Conns int
 	Log   func(string)
-	Meter *Meter // how far it is, for a progress bar (optional)
+	Meter *Meter          // how far it is, for a progress bar (optional)
+	Stop  <-chan struct{} // closed: give up (the job was stopped, the share closed); nil: never
 }
+
+// ErrStopped: fetching the index was given up because Stop closed.
+var ErrStopped = errors.New("stopped while fetching the share's index")
 
 func (o BuildOpts) log(f string, a ...any) {
 	if o.Log != nil {
@@ -237,6 +257,20 @@ func BuildIndex(m Manifest, key []byte, path string, o BuildOpts) (string, error
 		o.Conns = 8
 	}
 	pool := newConnPool(o.Dial, o.Conns)
+	pool.stop = o.Stop
+	if o.Stop != nil { // a fetcher waiting for a connection to come back hears of it too
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-o.Stop:
+				pool.mu.Lock()
+				pool.cond.Broadcast()
+				pool.mu.Unlock()
+			case <-done:
+			}
+		}()
+	}
 	o.Meter.start()
 	pool.meter = o.Meter
 	defer pool.close()
@@ -674,9 +708,10 @@ type LoadOpts struct {
 	Password string
 	IndexDir string
 	Log      func(string)
-	Conns    int    // connections for fetching the index (default min(16, account connections))
-	ListOK   bool   // browsing: a saved file list will do (downloads, streaming and checks need the full index)
-	Meter    *Meter // how far fetching the index is, when it has to be fetched (optional)
+	Conns    int             // connections for fetching the index (default min(16, account connections))
+	ListOK   bool            // browsing: a saved file list will do (downloads, streaming and checks need the full index)
+	Meter    *Meter          // how far fetching the index is, when it has to be fetched (optional)
+	Stop     <-chan struct{} // closed: give up fetching the index (BuildOpts.Stop)
 }
 
 // IndexPath: the cache file for one manifest (a re-published share gets a new one).
@@ -777,19 +812,23 @@ func loadVia(link *Link, a *nntp.Account, o LoadOpts, logf func(string, ...any))
 		return nil, err
 	}
 	if ix == nil { // nothing usable saved: fetch the index
-		conns := o.Conns
-		if conns <= 0 {
-			conns = min(16, max(1, a.Connections))
-		}
-		t0 := time.Now()
-		if _, err := BuildIndex(m, key, path, BuildOpts{Dial: dial, Conns: conns, Log: o.Log, Meter: o.Meter}); err != nil {
-			return nil, err
-		}
-		logf("core index: indexed in %.1fs -> %s", time.Since(t0).Seconds(), filepath.Base(path))
-		CacheMu.Lock()
-		ix, err = OpenIndex(path, key)
-		CacheMu.Unlock()
-		if err != nil {
+		if ix, err = buildOnce(path, o.Stop, logf, func() (*Index, error) {
+			if ix, err := openCached(path, o.ListOK, key, logf); ix != nil || err != nil {
+				return ix, err // built while this one waited
+			}
+			conns := o.Conns
+			if conns <= 0 {
+				conns = min(16, max(1, a.Connections))
+			}
+			t0 := time.Now()
+			if _, err := BuildIndex(m, key, path, BuildOpts{Dial: dial, Conns: conns, Log: o.Log, Meter: o.Meter, Stop: o.Stop}); err != nil {
+				return nil, err
+			}
+			logf("core index: indexed in %.1fs -> %s", time.Since(t0).Seconds(), filepath.Base(path))
+			CacheMu.Lock()
+			defer CacheMu.Unlock()
+			return OpenIndex(path, key)
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -805,6 +844,41 @@ func loadVia(link *Link, a *nntp.Account, o LoadOpts, logf func(string, ...any))
 		logf("core index: %d pool entries, %d files, segment_size=%d", ix.PoolCount, ix.FileCount, ix.SegmentSize)
 	}
 	return ix, nil
+}
+
+// building: the index files being fetched right now. Two downloads of one share (or a download
+// and the share page) would both build it, and the second one's rename fails (Windows) or
+// replaces the file under the first one's open index; the second waits for the first instead.
+var (
+	buildMu  sync.Mutex
+	building = map[string]chan struct{}{}
+)
+
+func buildOnce(path string, stop <-chan struct{}, logf func(string, ...any), build func() (*Index, error)) (*Index, error) {
+	k := strings.ToLower(filepath.Clean(path))
+	for {
+		buildMu.Lock()
+		wait, busy := building[k]
+		if !busy {
+			done := make(chan struct{})
+			building[k] = done
+			buildMu.Unlock()
+			defer func() {
+				buildMu.Lock()
+				delete(building, k)
+				buildMu.Unlock()
+				close(done)
+			}()
+			return build()
+		}
+		buildMu.Unlock()
+		logf("core index: already being fetched for another download of this share; waiting for it")
+		select {
+		case <-wait:
+		case <-stop:
+			return nil, ErrStopped
+		}
+	}
 }
 
 // openCached opens what the cache has for this index: the full index (an older-format one is

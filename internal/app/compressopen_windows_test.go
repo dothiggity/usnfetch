@@ -70,4 +70,12 @@ func TestCompressedIndexOpensWithoutUnpacking(t *testing.T) {
 			t.Fatalf("on disk %d after opening it, %d compressed (size %d): opening it unpacked it", now, packed, size)
 		}
 	}
+	// the cache's upkeep slims an idle compressed index to its file list: reading it for that
+	// mustn't unpack it either (GBs written just before it's deleted)
+	if err := share.Slim(p, share.ListPath(p)); err != nil {
+		t.Fatal(err)
+	}
+	if now := diskSize(p, size); now != packed {
+		t.Fatalf("on disk %d after slimming it, %d compressed (size %d): Slim unpacked it", now, packed, size)
+	}
 }

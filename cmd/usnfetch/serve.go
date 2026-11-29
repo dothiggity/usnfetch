@@ -77,7 +77,7 @@ func startServe(o serveOpts) (*running, error) {
 		return nil, err
 	}
 	srv := web.New(Version, m, cat, webui.FS, o.dev)
-	srv.DataFrom = o.dataFrom
+	srv.DataFrom, srv.DataUsual = o.dataFrom, usualData()
 	h, p := o.host, o.port
 	if h == "" {
 		h = m.Settings.Web.Host
@@ -105,11 +105,14 @@ func startServe(o serveOpts) (*running, error) {
 }
 
 // Stop ends the web server and saves the running jobs' checkpoints.
-func (r *running) Stop() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (r *running) Stop() { r.stop(5*time.Second, 20*time.Second) }
+
+// stop: up to web for the web server's requests to end, then up to jobs for the jobs to save.
+func (r *running) stop(web, jobs time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), web)
 	_ = r.hs.Shutdown(ctx)
 	cancel()
-	r.M.Shutdown(20 * time.Second)
+	r.M.Shutdown(jobs)
 }
 
 func cmdServe(args []string) int {
@@ -166,6 +169,7 @@ func cmdSetPassword(args []string) int {
 	} else {
 		s.Web.PasswordHash = ""
 	}
+	s.Web.Secret = app.RandomID(32) // every browser logged in with the old password logs in again
 	if err := app.SaveSettings(s, path); err != nil {
 		logf("error: %v", err)
 		return 1

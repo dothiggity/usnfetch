@@ -797,14 +797,24 @@ func (ix *Index) buildOffsets(fe *FileEntry) error {
 	for rows.Next() {
 		var r row
 		var size sql.NullInt64
-		_ = rows.Scan(&r.idx, &size)
+		if err := rows.Scan(&r.idx, &size); err != nil {
+			rows.Close()
+			return err
+		}
 		r.size = size.Int64
 		if r.size == 0 {
 			r.size = ss
 		}
 		all = append(all, r)
 	}
+	err = rows.Err() // a read that stopped early would save a short offset table, and the file download short
 	rows.Close()
+	if err != nil {
+		return err
+	}
+	if fe.SegCount > 0 && int64(len(all)) != fe.SegCount {
+		return fmt.Errorf("%s: %d of its %d segments are in the index", fe.Path, len(all), fe.SegCount)
+	}
 	w, done, err := ix.writer()
 	if err != nil {
 		return err

@@ -151,6 +151,7 @@ type PackResult struct {
 	Failed   map[string]string `json:"failed"`
 	ElapsedS float64           `json:"elapsed_s"`
 	Complete bool              `json:"complete"`
+	Fatal    string            `json:"fatal,omitempty"` // why it stopped itself (the provider turning it away)
 }
 
 // PackFetcher downloads packed files: each packed segment holding a wanted file is
@@ -174,6 +175,9 @@ type PackFetcher struct {
 	done           []string
 	missing        map[string]string
 	failed         map[string]string
+	fatal          string        // why it stopped itself (under mu)
+	odd            map[int64]int // odd replies per packed segment (under mu)
+	turned         refusals
 }
 
 func NewPackFetcher(ix *share.Index, wanted []Wanted, pool *Pool, log func(string)) (*PackFetcher, error) {
@@ -182,7 +186,7 @@ func NewPackFetcher(ix *share.Index, wanted []Wanted, pool *Pool, log func(strin
 		return nil, err
 	}
 	p := &PackFetcher{Index: ix, Pool: pool, Log: log, MissingRetries: 3, RetryWait: 60 * time.Second, groups: map[int64][]Wanted{},
-		aead: aead, stop: make(chan struct{}), missing: map[string]string{}, failed: map[string]string{}}
+		aead: aead, stop: make(chan struct{}), missing: map[string]string{}, failed: map[string]string{}, odd: map[int64]int{}}
 	for _, w := range wanted {
 		if w.File.Pack == nil {
 			return nil, fmt.Errorf("%s is not a packed file", w.File.Path)
@@ -227,7 +231,7 @@ func (p *PackFetcher) one(c *nntp.Conn, pid int64, st *Stats) error {
 			return err
 		}
 		if len(p.Pool.Accounts.Backup) > 0 {
-			plain = p.Pool.BackupFetch(seg, p.aead, false)
+			plain = p.Pool.BackupFetch(seg, p.aead, false, p.stop)
 		}
 		if plain == nil {
 			return err
@@ -257,6 +261,18 @@ func (p *PackFetcher) one(c *nntp.Conn, pid int64, st *Stats) error {
 		}
 	}
 	return nil
+}
+
+// oddReply: err is an odd answer about pid's article, given oddReplies times now.
+func (p *PackFetcher) oddReply(pid int64, err error) bool {
+	var odd *nntp.ReplyError
+	if !errors.As(err, &odd) {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.odd[pid]++
+	return p.odd[pid] >= oddReplies
 }
 
 func (p *PackFetcher) pass(pids []int64, st *Stats) []int64 {
@@ -302,6 +318,7 @@ func (p *PackFetcher) pass(pids []int64, st *Stats) []int64 {
 					mu.Unlock()
 				case err == nil:
 					backoff = time.Second
+					p.turned.good()
 					if c.Yield() { // something else is waiting for a connection
 						c.Close()
 						c = nil
@@ -316,12 +333,26 @@ func (p *PackFetcher) pass(pids []int64, st *Stats) []int64 {
 					missing = append(missing, pid)
 					mu.Unlock()
 					st.Missing.Add(1)
-				case errors.Is(err, ErrCorrupt) || errors.Is(err, errIndex):
+				case errors.Is(err, ErrCorrupt) || errors.Is(err, errIndex) || p.oddReply(pid, err):
 					p.mu.Lock()
 					for _, w := range p.groups[pid] {
 						p.failed[w.File.Path] = err.Error()
 					}
 					p.mu.Unlock()
+				case p.turned.refused(err): // the provider has turned the account down
+					mu.Lock()
+					queue = append(queue, pid)
+					mu.Unlock()
+					p.mu.Lock()
+					if p.fatal == "" {
+						p.fatal = "the provider keeps turning the connection away: " + err.Error()
+						if p.Log != nil {
+							p.Log("packed: stopping: " + p.fatal)
+						}
+					}
+					p.mu.Unlock()
+					p.Stop()
+					return
 				default: // connection trouble: requeue, reconnect, back off
 					st.Errors.Add(1)
 					mu.Lock()
@@ -382,7 +413,7 @@ func (p *PackFetcher) Run() PackResult {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return PackResult{Files: files, Done: append([]string{}, p.done...), Missing: p.missing, Failed: p.failed,
+	return PackResult{Files: files, Done: append([]string{}, p.done...), Missing: p.missing, Failed: p.failed, Fatal: p.fatal,
 		ElapsedS: float64(int(time.Since(st.Start).Seconds()*10)) / 10, Complete: len(p.done) == files}
 }
 

@@ -49,7 +49,9 @@ func (m *Manager) TidyIndexCache() {
 	}()
 }
 
-// indexInUse: an open share or a job holds the file.
+// indexInUse: an open share or a job still to run (queued, paused or running) holds the
+// file. A failed or stopped one in History doesn't: Resume fetches the index again if the
+// cache let it go, and until then "Forget this build" and the cache limit couldn't touch it.
 func (m *Manager) indexInUse(p string) bool {
 	if share.InUse(p) {
 		return true
@@ -60,7 +62,10 @@ func (m *Manager) indexInUse(p string) bool {
 		return true
 	}
 	for _, j := range m.jobs {
-		if strings.EqualFold(j.IndexFile, p) {
+		j.mu.Lock()
+		held := activeStates[j.State] && strings.EqualFold(j.IndexFile, p)
+		j.mu.Unlock()
+		if held {
 			return true
 		}
 	}

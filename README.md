@@ -89,6 +89,9 @@ Set a web password first (Settings → Web access, or `usnfetch set-password`). 
 `--host 0.0.0.0` and go to `http://<that computer>:7979/`. Without a password it only answers on
 its own computer.
 
+Behind a reverse proxy on the same computer, set the password too: if the proxy doesn't send
+`X-Forwarded-For`, every visitor looks local to usnfetch.
+
 On Linux, a systemd unit like this runs it as a service:
 
     [Service]

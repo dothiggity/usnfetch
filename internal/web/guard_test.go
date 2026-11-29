@@ -301,6 +301,13 @@ func TestRevealDataFolder(t *testing.T) {
 	if st, _, _ := s.do(t, call{method: "POST", path: "/api/system/reveal-data", body: "{}", ctype: "application/json", remote: true}); st == 200 {
 		t.Fatal("another computer opened the data folder")
 	}
+	// logged in from another computer: past the login, the handler itself says no
+	s.M.Settings.Web.PasswordHash = HashPassword("a long password")
+	ck := &http.Cookie{Name: cookieName, Value: s.makeSession()}
+	if st, code, _ := s.do(t, call{method: "POST", path: "/api/system/reveal-data", body: "{}", ctype: "application/json", remote: true, cookie: ck}); st != 403 || code != "not_local" {
+		t.Fatalf("logged in from another computer: %d %q, want 403 not_local", st, code)
+	}
+	s.M.Settings.Web.PasswordHash = ""
 	s.M.DataDir = filepath.Join(t.TempDir(), "gone")
 	if st, code, _ := s.do(t, call{method: "POST", path: "/api/system/reveal-data", body: "{}", ctype: "application/json"}); st != 404 || code != "no_folder" {
 		t.Fatalf("missing data folder: %d %q", st, code)

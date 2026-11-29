@@ -170,6 +170,19 @@ func LinkKey(link string) string {
 	return strings.Trim(strings.TrimSpace(first), "<>") + "/" + strings.ToLower(segs[1])
 }
 
+// safeID: letters, digits, - and _ only (folder IDs are hex), at most 128 of them.
+func safeID(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseLink parses usn:// and usenet:// share links.
 func ParseLink(link string) (*Link, error) {
 	canonical, err := DecodeLink(link)
@@ -207,6 +220,9 @@ func ParseLink(link string) (*Link, error) {
 		}
 	}
 	l.FolderID = segs[1]
+	if !safeID(l.FolderID) { // it names the share's files in the index cache (and a pattern finding them)
+		return nil, errors.New("share link's folder ID has characters a folder ID never has")
+	}
 	if len(segs) > 2 {
 		if fp := strings.ToLower(segs[2]); lowerHex(fp, 32, 64) {
 			l.OwnerFP = fp

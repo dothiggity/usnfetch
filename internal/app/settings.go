@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // Settings, stored as usnfetch_gui.json (the same file and format the Python apps use).
@@ -31,6 +32,7 @@ type Settings struct {
 	StreamConnections int              `json:"stream_connections"`
 	Web               WebSettings      `json:"web"`
 	SetupDone         bool             `json:"setup_done"`       // the first-run setup was finished or skipped
+	Recovered         string           `json:"-"`                // LoadSettings: the file was damaged, and what was loaded instead
 	SpeedLimit        float64          `json:"speed_limit_mbps"` // MB/s, 0 = no limit
 	Schedule          []ScheduleRule   `json:"schedule"`
 	Paused            bool             `json:"paused"`        // paused by hand
@@ -127,12 +129,24 @@ func ValidExtractMode(m string) bool {
 	return m == "" || m == ExtractOff || m == ExtractSets || m == ExtractAll
 }
 
-// LoadSettings reads the settings file over the defaults and unseals the passwords.
+// LoadSettings reads the settings file over the defaults and unseals the passwords. A file
+// that doesn't read as settings (cut short, or damaged) is kept as .damaged, and the last good
+// copy (.bak, from the save before) loads instead; Recovered says so.
 func LoadSettings(path string) (*Settings, error) {
 	s := defaultSettings()
 	raw, err := os.ReadFile(path)
 	if err == nil {
-		_ = json.Unmarshal(raw, &s)
+		if json.Unmarshal(raw, &s) != nil {
+			s = defaultSettings()
+			_ = os.WriteFile(path+".damaged", raw, 0o600)
+			name := filepath.Base(path)
+			if b, berr := os.ReadFile(path + ".bak"); berr == nil && json.Unmarshal(b, &s) == nil {
+				s.Recovered = name + " was damaged, so the copy from the save before it (" + name + ".bak) was loaded; the damaged one is kept as " + name + ".damaged"
+			} else {
+				s = defaultSettings()
+				s.Recovered = name + " was damaged and there is no good copy of it, so usnfetch starts from the default settings; the damaged one is kept as " + name + ".damaged"
+			}
+		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -182,8 +196,14 @@ func LoadSettings(path string) (*Settings, error) {
 	return &s, nil
 }
 
+// saveMu: one save at a time (the web app and the speed governor can save at the same moment).
+var saveMu sync.Mutex
+
 // SaveSettings seals the passwords and writes the file atomically (owner-only off Windows).
+// The file it replaces is kept as .bak, the copy LoadSettings falls back on.
 func SaveSettings(s *Settings, path string) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
 	c := *s
 	c.Accounts = make([]AccountSetting, len(s.Accounts))
 	for i, a := range s.Accounts {
@@ -194,19 +214,42 @@ func SaveSettings(s *Settings, path string) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(path, b, runtime.GOOS != "windows")
+	private := runtime.GOOS != "windows"
+	if old, err := os.ReadFile(path); err == nil && json.Valid(old) {
+		_ = writeAtomic(path+".bak", old, private)
+	}
+	return writeAtomic(path, b, private)
 }
 
+// writeAtomic: data in a temporary file of its own, on the disk, then renamed over path, so a
+// crash or power cut leaves the old file or the new one, whole.
 func writeAtomic(path string, data []byte, private bool) error {
-	tmp := path + ".tmp"
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
 	mode := os.FileMode(0o644)
 	if private {
 		mode = 0o600
 	}
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
+	err = f.Chmod(mode)
+	if _, werr := f.Write(data); err == nil {
+		err = werr
 	}
-	return os.Rename(tmp, path)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // Seal protects a secret at rest: Windows DPAPI (current user), unchanged elsewhere.

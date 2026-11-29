@@ -26,6 +26,17 @@ function h(tag, attrs, ...kids) {
 // replaceChildren that skips null/false placeholders (the DOM would print them as text)
 const put = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter((k) => k != null && k !== false));
 
+// inTurn: a queue for saves that must reach the server in order (two at once may be applied
+// either way round): each fn starts once the one before it has finished, failed or not.
+// turn.last(), inside fn: no other save waits behind this one, so its answer is the state to show
+// (an earlier answer would undo the clicks made since).
+function inTurn() {
+  let last = Promise.resolve(), n = 0;
+  const turn = (fn) => { n++; const p = last.then(fn, fn).finally(() => { n--; }); last = p.catch(() => {}); return p; };
+  turn.last = () => n === 1;
+  return turn;
+}
+
 // what the pointer is pressed on, from pointerdown until its click: a repaint in between
 // would swap the button out from under the click, and the click would never arrive
 let pressed = null, pressN = 0;
@@ -83,7 +94,7 @@ function fmtBytes(n, digits = 1) {
   if (n == null) return "—";
   const u = [["TB", 1e12], ["GB", 1e9], ["MB", 1e6], ["KB", 1e3]];
   for (const [s, v] of u) if (Math.abs(n) >= v) return (n / v).toFixed(n / v >= 100 ? 0 : digits) + " " + s;
-  return n + " B";
+  return Math.round(n) + " B";   // a rate under 1 KB/s comes as a fraction
 }
 const fmtRate = (r) => (r > 0 ? fmtBytes(r) + "/s" : "—");
 function fmtEta(s) {
@@ -161,16 +172,37 @@ function modal({ title, body, actions = [], wide = false, onclose }) {
 }
 
 // menu: a small list of labelled actions under a button ([label, run, kind] items)
+// menu: a list of actions under a button. A click outside or Tab closes it, Escape closes it
+// back onto its button, and the arrow keys move between its items (it opens on the first).
 function menu(anchor, items) {
   if (typeof openPop !== "undefined" && openPop) openPop.close();
   document.querySelectorAll(".popmenu").forEach((m) => m.remove());
   const r = anchor.getBoundingClientRect();
-  const m = h("div", { class: "popmenu", style: { top: `${r.bottom + 4}px`, right: `${Math.max(8, window.innerWidth - r.right)}px` } },
-    items.filter(Boolean).map(([label, run, kind]) => h("button", { class: "mi " + (kind || ""), type: "button", onclick: () => { m.remove(); run(); } }, label)));
+  let m = null;
+  const close = (refocus) => {
+    m.remove(); document.removeEventListener("mousedown", away, true); document.removeEventListener("keydown", keys, true);
+    if (refocus && anchor.isConnected) anchor.focus();
+  };
+  const away = (ev) => { if (!m.contains(ev.target)) close(false); };
+  const keys = (ev) => {
+    if (!m.isConnected) { document.removeEventListener("keydown", keys, true); return; }   // gone with a repaint
+    const its = [...m.querySelectorAll(".mi")], i = its.indexOf(document.activeElement);
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); close(true); }
+    else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const down = ev.key === "ArrowDown";
+      const to = i < 0 ? (down ? 0 : its.length - 1) : (i + (down ? 1 : its.length - 1)) % its.length;
+      if (its[to]) its[to].focus();
+    } else if (ev.key === "Tab") close(false);
+  };
+  m = h("div", { class: "popmenu", role: "menu", style: { top: `${r.bottom + 4}px`, right: `${Math.max(8, window.innerWidth - r.right)}px` } },
+    items.filter(Boolean).map(([label, run, kind]) => h("button", { class: "mi " + (kind || ""), type: "button", role: "menuitem", onclick: () => { close(false); run(); } }, label)));
   document.body.append(m);
   if (m.getBoundingClientRect().left < 8) { m.style.right = "auto"; m.style.left = "8px"; }   // not past the left edge (phones)
-  const away = (ev) => { if (!m.contains(ev.target)) { m.remove(); document.removeEventListener("mousedown", away, true); } };
   setTimeout(() => document.addEventListener("mousedown", away, true), 0);
+  document.addEventListener("keydown", keys, true);
+  const first = m.querySelector(".mi");
+  if (first) first.focus({ preventScroll: true });
 }
 
 // popover: a small panel under a button (filters and the like); a click outside, Escape or
@@ -325,11 +357,12 @@ const RUNNING = new Set(["planning", "downloading", "extracting", "stopping"]);
 function renderStatusBar(s, look) {
   const bar = $("#statusbar"); if (!bar) return;
   const th = s.throttle || {};
-  const jobs = s.transfer || [];
+  const jobs = s.transfer || [];   // the first 4 jobs, running ones first: the counts come from the whole queue
   const running = jobs.filter((j) => RUNNING.has(j.state));
   const cur = running[0];
-  const held = jobs.filter((j) => j.state === "paused").length;   // paused one by one: not "waiting to start"
-  const waiting = Math.max(0, (s.active || 0) - running.length - held);
+  const nRunning = s.running ?? running.length;
+  const held = s.paused ?? jobs.filter((j) => j.state === "paused").length;   // paused one by one: not "waiting to start"
+  const waiting = Math.max(0, (s.active || 0) - nRunning - held);
   const p = cur && cur.size ? pct(cur.bytes, cur.size) : 0;
   // a share's index being fetched (a job's, or a share being opened, when no job runs)
   // (paused: the bar says so, whatever still runs)
@@ -346,7 +379,7 @@ function renderStatusBar(s, look) {
       cur.state === "planning" && !cur.current ? h("span", { class: "faint" }, cur.index ? (cur.index.saving ? "saving its index" : "downloading its index") : "loading the share index…") : null,
       fp ? h("span", { class: "faint nowrap sb-fp adv" }, fp) : null,   // these two change every second
       cur.current ? h("span", { class: "faint sb-file adv", title: cur.current }, cur.current) : null,
-      running.length > 1 ? h("span", { class: "chip plain" }, `+${running.length - 1} more running`) : null];
+      nRunning > 1 ? h("span", { class: "chip plain" }, `+${nRunning - 1} more running`) : null];
   } else if (open1) {
     href = "#/share/" + open1.id;
     main = [h("span", { class: "sb-verb" }, open1.rest ? "Fetching" : "Opening"), h("b", { class: "sb-name", title: open1.title }, open1.title || "a share"),
@@ -1523,8 +1556,10 @@ async function pageShare(parts) {
     const box = h("div", { class: "panel" }, h("div", { class: "head" }, head), h("div", { class: "body" }, th));
     th.update(s);
     view.replaceChildren(box);
+    const mine = page;   // a tick that comes back after another page took over leaves that page alone
     await new Promise((resolve) => {
       every(900, async () => {
+        if (page !== mine) return;
         try { s = await api("/shares/" + sid); }
         catch (e) {
           if (e.code !== "not_open") { fail(e); return; }
@@ -1532,6 +1567,7 @@ async function pageShare(parts) {
           catch (e2) { fail(e2); }
           return;
         }
+        if (page !== mine) return;
         th.update(s);
         if (s.title) head.textContent = s.title;
         if (s.state !== "loading") { page.stop.forEach((f) => f()); page.stop = []; resolve(); }
@@ -1560,6 +1596,7 @@ function sharePassword(s) {
 
 async function renderShare(s, path) {
   const sid = s.id, info = s.info || {}, cat = s.catalog;
+  const mine = page;   // this render's page: code resuming after another page took over does nothing
   setTitle(shareTitle(s), "Catalog", "#/catalog");
   if (basket.all[sid] && basket.all[sid].title !== shareTitle(s)) { basket.all[sid].title = shareTitle(s); basket.save(); }
   // the whole build is rarely what's wanted: a plain button; the dock's Review & download is the main one
@@ -1716,22 +1753,30 @@ async function renderShare(s, path) {
     } catch (e) { fail(e); }
   }
 
-  // sample 0: watch a check already running (opening the share starts one), without a toast
+  // sample 0: watch a check already running (opening the share starts one), without a toast.
+  // One watch at a time: a second click (or "Check more thoroughly") hands its toast to it.
+  let checkWatch = null, checkToast = false;
   async function runCheck(sample) {
     if (sample) {
       try { s = await api(`/shares/${sid}/check`, { body: { sample } }); renderSummary(); }
       catch (e) { if (!fetching(e)) fail(e); else toast("Fetching the rest of the index first: the check can run once it's here"); return; }
     }
-    const t = setInterval(async () => {
-      try { s = await api("/shares/" + sid); } catch { clearInterval(t); return; }
+    checkToast = checkToast || !!sample;
+    if (checkWatch || page !== mine) return;
+    checkWatch = setInterval(async () => {
+      let now;
+      try { now = await api("/shares/" + sid); } catch { clearInterval(checkWatch); checkWatch = null; return; }
+      if (page !== mine || !checkWatch) return;
+      s = now;
       renderSummary();
       if (!s.checking) {
-        clearInterval(t);
+        clearInterval(checkWatch); checkWatch = null;
         const v = (s.check || {}).verdict;
-        if (sample || v !== "available") toast(`Availability: ${(VERDICT[v] || ["", v])[1]}`, v === "available" ? "ok" : v === "partial" ? "" : "bad");
+        if (checkToast || v !== "available") toast(`Availability: ${(VERDICT[v] || ["", v])[1]}`, v === "available" ? "ok" : v === "partial" ? "" : "bad");
+        checkToast = false;
       }
     }, 1200);
-    page.stop.push(() => clearInterval(t));
+    page.stop.push(() => { if (checkWatch) clearInterval(checkWatch); checkWatch = null; });
   }
 
   // ---- selection: rows bind to the basket
@@ -2063,6 +2108,7 @@ async function renderShare(s, path) {
   page.onJobDone = (j) => { if (j.share === sid) { if (mode === "search") runSearch(); else load(); } };
 
   renderSummary(); refreshSel(); await load();
+  if (page !== mine) return;   // load() went on to the build's one top folder (route): that page does these
   if (s.checking) runCheck(0).catch(() => {});
   if (s.fetching) watchFetch();
 }
@@ -2236,19 +2282,23 @@ async function pageActivity() {
 const PRIORITY_HELP = "0 is the highest. Providers with the same priority download together, each up to its own connection count. A provider with a lower priority (a higher number) is only asked for articles the ones above it don't have: use that for a block account.";
 const sw = (checked) => { const i = h("input", { type: "checkbox", checked }); return [i, h("label", { class: "switch" }, i, h("span"))]; };
 let fieldN = 0;
-// field: a label, its input and help for a .form grid. The label is tied to the input (the
-// first one inside, for a switch or a row of controls), and the help is read out with it.
-// the data folder: where it is and what chose it, read only (it's set when usnfetch starts)
-function dataFolderHelp(from) {
-  return "Settings, the catalog, the job list and share indexes. " + ({
+// the data folder: where it is and what chose it, read only (it's set when usnfetch starts).
+// d: the settings or setup answer (data_from, program, data_usual, index_elsewhere).
+function dataFolderHelp(d) {
+  const prog = d.program || "usnfetch";   // usnfetch.exe on Windows, usnfetch elsewhere
+  const holds = d.index_elsewhere ? "Settings, the catalog and the job list (share indexes are in the Share index folder). " : "Settings, the catalog, the job list and share indexes. ";
+  return holds + ({
     flag: "Set when usnfetch starts, with --data (in its shortcut or on the command line). To move it, close usnfetch, move the folder, then change --data.",
     env: "Set by the USNFETCH_DATA environment variable. To move it, close usnfetch, move the folder, then change that variable.",
-    portable: "Beside usnfetch.exe, because there's a file called portable next to it. To move it, close usnfetch and move the whole folder usnfetch.exe is in.",
-    beside: "Beside usnfetch.exe, where an older version kept its settings.",
-  }[from] || "The usual place for your user. To keep it somewhere else, close usnfetch and move this folder, then start usnfetch with --data <folder>. For a portable copy, move what's in it next to usnfetch.exe and add an empty file called portable there.");
+    portable: `Beside ${prog}, because there's a file called portable next to it. To move it, close usnfetch and move the whole folder ${prog} is in.`,
+    beside: `Beside ${prog}, where an older version kept its settings.` + (d.data_usual ? ` To keep it in the usual place for your user instead, close usnfetch and move usnfetch's files from here (usnfetch_gui.json, usnfetch.db and its folders) to ${d.data_usual}.` : ""),
+    exe: `Beside ${prog}: there's no folder for your user's data on this computer. To keep it somewhere else, start usnfetch with --data <folder>.`,
+  }[d.data_from] || `The usual place for your user. To keep it somewhere else, close usnfetch and move this folder, then start usnfetch with --data <folder>. For a portable copy, move what's in it next to ${prog} and add an empty file called portable there.`);
 }
 const dataFolderPath = (dir) => h("div", { class: "mono", style: { wordBreak: "break-all", padding: "6px 0" } }, dir);
 
+// field: a label, its input and help for a .form grid. The label is tied to the input (the
+// first one inside, for a switch or a row of controls), and the help is read out with it.
 const field = (label, input, help) => {
   const ctl = input instanceof Element ? (input.matches("input,select,textarea") ? input : input.querySelector("input,select,textarea")) : null;
   let helpEl = null;
@@ -2504,7 +2554,12 @@ async function pageSetup(parts) {
       if (bad.length && !(await confirmBox("The connection test failed", `${why} Downloads will fail until that is fixed. Continue anyway?`, "Continue anyway"))) return;
       go("folders");
     } }, "Next");
-    const save = async (accounts) => { const sv = await api("/settings", { method: "PUT", body: { accounts } }); info.accounts = sv.accounts; render(); return sv.accounts; };
+    const turn = inTurn();   // quick toggles one after another, each with the list as it was clicked
+    const save = (accounts) => turn(async () => {
+      const sv = await api("/settings", { method: "PUT", body: { accounts } });
+      if (turn.last()) { info.accounts = sv.accounts; render(); }
+      return sv.accounts;
+    });
     const testNew = async (a) => {
       status[a.id] = { message: "connecting…" }; render();
       status[a.id] = await testProvider(a); render();
@@ -2521,18 +2576,24 @@ async function pageSetup(parts) {
             status,
             onEdit: (a) => providerDialog(a, async (p) => { await save(list.map((x) => (x.id === a.id ? p : x))); testNew(info.accounts.find((x) => x.id === a.id)); }),
             onRemove: async (a) => { if (await confirmBox("Remove provider", `Remove ${a.name || a.server}?`, "Remove", "danger solid")) save(list.filter((x) => x.id !== a.id)).catch(fail); },
-            onToggle: (a, on, redraw) => { if (redraw) return render(); save(list.map((x) => (x.id === a.id ? { ...x, enabled: on } : x))).catch(fail); } }),
+            onToggle: (a, on, redraw) => { if (redraw) return render(); info.accounts = info.accounts.map((x) => (x.id === a.id ? { ...x, enabled: on } : x)); save(info.accounts).catch(fail); } }),
           h("div", { class: "muted small", style: { marginTop: "8px" } }, providersSummary(list))]
         : emptyState("server", null, "No provider yet."));
     }
     render();
+    // imported here, on this page (a route() would leave the connection tests painting a page gone)
+    const callout = sabCallout ? h("div", { class: "note callout" }, icon("server"),
+      h("span", { class: "grow" }, "SABnzbd is set up on this computer. Import its servers, with their passwords and priorities?"),
+      h("button", { class: "btn primary sm", onclick: async () => {
+        try {
+          const r = await api("/settings/import-sab", { body: { path: info.sab_ini } });
+          info.accounts = r.settings.accounts; toast(`${r.added} provider${r.added === 1 ? "" : "s"} imported`, "ok");
+          callout.remove(); render(); for (const a of info.accounts) testNew(a);
+        } catch (e) { fail(e); }
+      } }, "Import from SABnzbd")) : null;
     put(card, h("div", { class: "body" }, h("h2", {}, "Your Usenet provider"),
       h("p", { class: "muted" }, "usnfetch downloads from your own Usenet account, the way SABnzbd does. Add the provider you use; add more if you have them, for example a block account at a lower priority."),
-      sabCallout ? h("div", { class: "note callout" }, icon("server"),
-        h("span", { class: "grow" }, "SABnzbd is set up on this computer. Import its servers, with their passwords and priorities?"),
-        h("button", { class: "btn primary sm", onclick: async () => {
-          try { const r = await api("/settings/import-sab", { body: { path: info.sab_ini } }); info.accounts = r.settings.accounts; toast(`${r.added} provider${r.added === 1 ? "" : "s"} imported`, "ok"); route(); for (const a of info.accounts) testNew(a); } catch (e) { fail(e); }
-        } }, "Import from SABnzbd")) : null,
+      callout,
       listBox,
       h("div", { class: "row-btns" },
         h("button", { class: "btn", onclick: () => providerDialog(null, async (p) => { const before = new Set(info.accounts.map((a) => a.id)); const all = await save([...info.accounts, p]); const added = all.find((a) => !before.has(a.id)); if (added) testNew(added); }) }, icon("plus"), "Add a provider"),
@@ -2571,7 +2632,7 @@ async function pageSetup(parts) {
       h("div", { class: "form" }, h("label", { class: "k" }, "Download folder"), h("div", {}, h("div", { class: "inline nowrap-row" }, dl, browseBtn(dl)), dlState),
         h("div", { class: "help" }, "Each download gets a folder of its own in here, named after the share. Shares can be very large, so pick a drive with room.")),
       info.data_dir ? h("div", { class: "form" }, h("label", { class: "k" }, "Data folder"), dataFolderPath(info.data_dir),
-        h("div", { class: "help" }, dataFolderHelp(info.data_from))) : null,
+        h("div", { class: "help" }, dataFolderHelp(info))) : null,
       h("details", { class: "more" + (info.index_dir ? "" : " adv") }, h("summary", {}, "Advanced: where share indexes are kept"),
         h("div", { class: "form" }, h("label", { class: "k" }, "Share index folder"), h("div", {}, h("div", { class: "inline nowrap-row" }, ix, browseBtn(ix)), ixState),
           h("div", { class: "help" }, "Each share's index, about 100 MB per TB of share, kept so it opens in seconds next time. Leave it empty to keep them in the data folder."))),
@@ -2583,7 +2644,7 @@ async function pageSetup(parts) {
   put(card, h("div", { class: "body" }, h("h2", {}, "All set: now add some shares"),
     h("p", { class: "muted" }, "usnfetch doesn't come with any shares. It opens the usn:// share links you already have:"),
     addSharesHelp(false),
-    h("p", { class: "muted small" }, "Providers, folders and everything else can be changed later in Settings."),
+    h("p", { class: "muted small" }, "Providers, the download folder and the rest can be changed later in Settings. The data folder is set when usnfetch starts (see Settings)."),
     foot(h("span", { class: "grow" }), h("button", { class: "btn", onclick: () => { location.hash = "#/catalog"; } }, "Go to the catalog"))));
 }
 
@@ -2619,9 +2680,13 @@ async function pageSettings() {
   // Usenet providers: edits are tested as soon as they are saved
   const accBody = h("div");
   const accStatus = {};
-  async function saveAccounts(accounts, test) {   // test: the id of an edited provider, or "new"
+  const accTurn = inTurn();   // provider changes reach the server in order (quick toggles)
+  const saveAccounts = (accounts, test) => accTurn(() => saveAccountsNow(accounts, test));
+  async function saveAccountsNow(accounts, test) {   // test: the id of an edited provider, or "new"
     const before = new Set(s.accounts.map((x) => x.id));
-    s = await api("/settings", { method: "PUT", body: { accounts } }); renderAccounts();
+    const sv = await api("/settings", { method: "PUT", body: { accounts } });
+    if (!accTurn.last()) return;   // more changes wait behind this one: the screen already shows them
+    s = sv; renderAccounts();
     const a = test === "new" ? s.accounts.find((x) => !before.has(x.id)) : test ? s.accounts.find((x) => x.id === test) : null;
     if (a) { accStatus[a.id] = { message: "testing the connection…" }; renderAccounts(); accStatus[a.id] = await testProvider(a); renderAccounts(); }
   }
@@ -2630,7 +2695,7 @@ async function pageSettings() {
       ? [providersTable(s.accounts, { status: accStatus,
           onEdit: (a) => providerDialog(a, (p) => saveAccounts(s.accounts.map((x) => (x.id === a.id ? p : x)), a.id)),
           onRemove: async (a) => { if (await confirmBox("Remove provider", `Remove ${a.name || a.server}?`, "Remove", "danger solid")) saveAccounts(s.accounts.filter((x) => x.id !== a.id)).catch(fail); },
-          onToggle: (a, on, redraw) => { if (redraw) return renderAccounts(); saveAccounts(s.accounts.map((x) => (x.id === a.id ? { ...x, enabled: on } : x))).catch(fail); } }),
+          onToggle: (a, on, redraw) => { if (redraw) return renderAccounts(); s.accounts = s.accounts.map((x) => (x.id === a.id ? { ...x, enabled: on } : x)); saveAccounts(s.accounts).catch(fail); } }),
         h("div", { class: "muted", style: { marginTop: "10px", fontSize: "12.5px" } }, providersSummary(s.accounts))]
       : h("div", { class: "note warn" }, "No Usenet provider yet: add one, import them from SABnzbd, or ", h("a", { href: "#/setup/providers" }, "run the setup"), "."));
   }
@@ -2688,7 +2753,7 @@ async function pageSettings() {
       ...adv("max_parallel_jobs", "Parallel jobs", d.max_parallel_jobs, "How many downloads run at once."),
       ...adv("missing_retries", "Missing-article retries", d.missing_retries, "Retry passes (1, 2, 3… minutes apart) for articles missing on every account."),
       ...adv("stream_connections", "Streaming connections", d.stream_connections, "At most this many of the provider's connections play files straight from Usenet in the browser; downloads hand them over while you watch."),
-      ...(s.data_dir ? field("Data folder", dataFolderPath(s.data_dir), dataFolderHelp(s.data_from)) : []),
+      ...(s.data_dir ? field("Data folder", dataFolderPath(s.data_dir), dataFolderHelp(s)) : []),
       ...adv("index_dir", "Share index folder", h("div", { class: "inline nowrap-row" }, d.index_dir, browseBtn(d.index_dir)), "Where each share's index is kept once opened. Shares don't change, so nothing here expires by age."),
       ...adv("index_cache_gb", "Full indexes, up to (GB)", d.index_cache_gb, "Downloads, previews and checks use a share's full index (about 100 MB per TB of share). Past this much, the ones used least recently are cut down to their file list, which is zipped and kept, so browsing stays instant; the rest is fetched again when needed. 0 keeps only file lists for shares not in use."),
       ...adv("sevenzip_path", "7-Zip", d.sevenzip_path, tools.sevenzip_path),
@@ -2834,8 +2899,10 @@ async function pageSystem() {
     logParts[0], logParts[1], showLog,
     h("button", { class: "btn sm", title: "Copy the lines shown", onclick: () => copyText(logs.textContent) }, icon("copy"), "Copy")),
   logParts[2]));
-  let seq = 0;
+  let seq = 0, ticking = false;   // one tick at a time: two asking for the same log lines would show them twice
   every(2000, async () => {
+    if (ticking) return;
+    ticking = true;
     try {
       const st = await api("/status");
       const mem = await api("/debug/memory").catch(() => null);
@@ -2858,14 +2925,14 @@ async function pageSystem() {
           h("div", { class: "v mono", style: { fontSize: "13px", whiteSpace: "normal", wordBreak: "break-all" } }, st.data_dir,
             SESSION.local ? h("button", { class: "btn sm ghost", style: { marginLeft: "8px" }, title: "Open it in the file manager",
               onclick: () => api("/system/reveal-data", { body: {} }).catch(fail) }, icon("folder"), "Open") : null),
-          h("div", { class: "s" }, "Settings, the catalog, the job list and share indexes")) : null);
+          h("div", { class: "s" }, st.index_elsewhere ? `Settings, the catalog and the job list. Share indexes: ${st.index_where}` : "Settings, the catalog, the job list and share indexes")) : null);
       const l = await api("/logs?after=" + seq);
       if (l.lines.length) {
         all.push(...l.lines);
         if (all.length > 6000) { all = all.slice(-4000); showLogs(true); } else showLogs(false, l.lines);
       }
       seq = l.seq;
-    } catch { /* ignore */ }
+    } catch { /* ignore */ } finally { ticking = false; }
   });
 }
 

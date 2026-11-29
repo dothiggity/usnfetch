@@ -71,6 +71,7 @@ func (m *Manager) resetSettings(keepProviders bool) error {
 	if err := SaveSettings(&s, m.SettingsPath); err != nil {
 		return err
 	}
+	_ = os.Remove(m.SettingsPath + ".bak") // the settings just reset, providers and all: no copy of them left behind
 	fresh, err := LoadSettings(m.SettingsPath)
 	if err != nil {
 		return err

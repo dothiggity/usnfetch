@@ -58,7 +58,7 @@ func (s *Server) fetchFull(ss *session) {
 			done(err.Error())
 			return
 		}
-		ix, err := share.LoadShare(ss.Link, share.LoadOpts{Accounts: accts.All(), Password: password, IndexDir: s.M.IndexDir(), Log: ss.log, Meter: ss.measure()})
+		ix, err := share.LoadShare(ss.Link, share.LoadOpts{Accounts: accts.All(), Password: password, IndexDir: s.M.IndexDir(), Log: ss.log, Meter: ss.measure(), Stop: ss.gone()})
 		ss.measured()
 		if err == nil {
 			err = ix.EnsureTree(ss.log)

@@ -50,3 +50,21 @@ func TestDeleteFilesKeepsSharedFolder(t *testing.T) {
 		t.Fatalf("the last job's delete left the folder: %v", err)
 	}
 }
+
+// A download folder at a drive's root (E:\) holds its job folders like any other: Delete
+// files and Keep free work there too.
+func TestInDownloadsAtDriveRoot(t *testing.T) {
+	m := &Manager{Settings: &Settings{}}
+	root := filepath.VolumeName(t.TempDir()) + string(os.PathSeparator)
+	m.Settings.CompleteDir = root
+	if !m.inDownloads(filepath.Join(root, "Some Pack")) {
+		t.Errorf("%q not seen as inside %q", filepath.Join(root, "Some Pack"), root)
+	}
+	if m.inDownloads(root) {
+		t.Errorf("the download folder %q counted as inside itself", root)
+	}
+	m.Settings.CompleteDir = filepath.Join(root, "dl")
+	if !m.inDownloads(filepath.Join(root, "dl", "x")) || m.inDownloads(filepath.Join(root, "dl")) || m.inDownloads(filepath.Join(root, "dlx", "y")) {
+		t.Error("a folder below the root: wrong answer")
+	}
+}

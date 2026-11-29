@@ -30,9 +30,11 @@ func (ix *Index) dirs() (*dirCache, error) {
 		return ix.dc, nil
 	}
 	// a read-only pool of its own, opened now: the folder tables can be newer than the
-	// pooled immutable connections, which never notice a schema change
+	// pooled immutable connections, which never notice a schema change. Not immutable
+	// itself: it reads files, which settleLayout writes to while the share is open, and an
+	// immutable connection would go on reading pages from before a write split them
 	if ix.sdb == nil {
-		db, err := sql.Open("sqlite", sqliteURI(ix.Path, "mode=ro&immutable=1"))
+		db, err := sql.Open("sqlite", sqliteURI(ix.Path, "mode=ro&_pragma=busy_timeout(30000)"))
 		if err != nil {
 			return nil, err
 		}

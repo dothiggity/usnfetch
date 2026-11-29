@@ -174,7 +174,8 @@ func Convert(path string) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	for _, q := range []string{ddl, "ATTACH DATABASE " + quoteSQL(path) + " AS old"} {
+	// the old file read only: opened for writing, Windows unpacks one the cache compressed
+	for _, q := range []string{ddl, "ATTACH DATABASE " + quoteSQL(sqliteURI(path, "mode=ro")) + " AS old"} {
 		if _, err := db.Exec(q); err != nil {
 			return err
 		}
@@ -291,7 +292,9 @@ func Slim(src, dst string) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	for _, q := range []string{ddl, "ATTACH DATABASE " + quoteSQL(src) + " AS src"} {
+	// the full index read only: opened for writing, Windows unpacks one the cache compressed
+	// (GBs written just before it's deleted)
+	for _, q := range []string{ddl, "ATTACH DATABASE " + quoteSQL(sqliteURI(src, "mode=ro")) + " AS src"} {
 		if _, err := db.Exec(q); err != nil {
 			return err
 		}

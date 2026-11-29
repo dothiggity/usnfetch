@@ -290,24 +290,32 @@ func IsArticleErr(err error) bool {
 	return errors.Is(err, nntp.ErrMissing) || errors.Is(err, ErrCorrupt)
 }
 
-// BackupFetch asks the backup accounts for a segment the primaries could not supply.
-func (p *Pool) BackupFetch(seg share.Segment, aead cipher.AEAD, checkSize bool) []byte {
+// BackupFetch asks the backup accounts for a segment the primaries could not supply. stop
+// (may be nil) ends the wait for a backup connection.
+func (p *Pool) BackupFetch(seg share.Segment, aead cipher.AEAD, checkSize bool, stop <-chan struct{}) []byte {
 	for _, a := range p.Accounts.Backup {
 		sem := p.backup[a]
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-stop:
+			return nil
+		}
 		data := func() []byte {
 			defer func() { <-sem }()
-			c, err := p.Get(a)
-			if err != nil {
-				return nil
-			}
-			data, err := FetchAndDecrypt(c, seg, aead, checkSize)
-			if err != nil && !IsArticleErr(err) {
+			for try := 0; try < 2; try++ { // a pooled connection the server dropped fails on first use: once more on a new one
+				c, err := p.Get(a)
+				if err != nil {
+					return nil
+				}
+				data, err := FetchAndDecrypt(c, seg, aead, checkSize)
+				if err == nil || IsArticleErr(err) {
+					p.Put(c)
+					return data
+				}
 				c.Close()
-				return nil
+				p.DropIdle(a)
 			}
-			p.Put(c)
-			return data
+			return nil
 		}()
 		if data != nil {
 			return data

@@ -57,6 +57,28 @@ func (e *LoginError) Error() string {
 	return fmt.Sprintf("%s rejected the username or password (%s)", e.Server, e.Reply)
 }
 
+// RefusedError: the server greeted with a refusal (502 and the like): too many connections
+// open, or the account isn't active.
+type RefusedError struct{ Server, Greeting string }
+
+func (e *RefusedError) Error() string {
+	return fmt.Sprintf("%s turned the connection away (%s): too many connections open, or the account is not active", e.Server, e.Greeting)
+}
+
+// Refused: the server turned this connection or its login down. Many providers say so for
+// a moment (too many connections); one that keeps saying it has turned the account down.
+func Refused(err error) bool {
+	var le *LoginError
+	var re *RefusedError
+	return errors.As(err, &le) || errors.As(err, &re)
+}
+
+// ReplyError: an answer to a command that is none of the expected ones. The connection is
+// still in step (only the status line came).
+type ReplyError struct{ Cmd, Reply string }
+
+func (e *ReplyError) Error() string { return fmt.Sprintf("nntp: %s: %s", e.Cmd, e.Reply) }
+
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
@@ -143,7 +165,7 @@ func connect(a *Account, timeout time.Duration) (*Conn, error) {
 	}
 	if !strings.HasPrefix(greet, "20") {
 		c.Close()
-		return nil, fmt.Errorf("%s turned the connection away (%s): too many connections open, or the account is not active", a.Server, greet)
+		return nil, &RefusedError{Server: a.Server, Greeting: greet}
 	}
 	if a.User != "" {
 		r, err := conn.Cmd("AUTHINFO USER " + a.User)
@@ -196,7 +218,7 @@ func (c *Conn) Body(msgid string) ([]byte, error) {
 	case strings.HasPrefix(r, "430"), strings.HasPrefix(r, "423"), strings.HasPrefix(r, "420"):
 		return nil, ErrMissing
 	}
-	return nil, fmt.Errorf("nntp: BODY <%s>: %s", msgid, r)
+	return nil, &ReplyError{Cmd: "BODY " + id, Reply: r}
 }
 
 // Stat reports whether the server has the article.
@@ -215,7 +237,7 @@ func (c *Conn) Stat(msgid string) (bool, error) {
 	case strings.HasPrefix(r, "430"), strings.HasPrefix(r, "423"), strings.HasPrefix(r, "420"):
 		return false, nil
 	}
-	return false, fmt.Errorf("nntp: STAT: %s", r)
+	return false, &ReplyError{Cmd: "STAT", Reply: r}
 }
 
 // msgidArg: a Message-ID in angle brackets, ready for a command, or false when it can't

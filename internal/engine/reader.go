@@ -109,7 +109,7 @@ func (r *FileReader) fetch(seg share.Segment, checkSize bool) ([]byte, error) {
 		r.Pool.DropIdle(c.Account)
 	}
 	if err != nil && len(r.Pool.Accounts.Backup) > 0 {
-		if d := r.Pool.BackupFetch(seg, r.aead, checkSize); d != nil {
+		if d := r.Pool.BackupFetch(seg, r.aead, checkSize, nil); d != nil {
 			return d, nil
 		}
 	}

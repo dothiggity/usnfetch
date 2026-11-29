@@ -123,6 +123,7 @@ func CheckAvailability(ix *share.Index, accts *AccountSet, sample, conns int) (*
 		var mu sync.Mutex
 		ok := map[int]bool{}
 		next := 0
+		var redo []int // samples a failed connection didn't finish: the other connections take them
 		var wg sync.WaitGroup
 		for w := 0; w < max(1, min(conns, a.Connections, len(segs))); w++ {
 			wg.Add(1)
@@ -139,12 +140,17 @@ func CheckAvailability(ix *share.Index, accts *AccountSet, sample, conns int) (*
 				defer c.Close()
 				for {
 					mu.Lock()
-					if next >= len(segs) {
+					var k int
+					switch {
+					case len(redo) > 0:
+						k, redo = redo[len(redo)-1], redo[:len(redo)-1]
+					case next < len(segs):
+						k = next
+						next++
+					default:
 						mu.Unlock()
 						return
 					}
-					k := next
-					next++
 					mu.Unlock()
 					s := segs[k]
 					prim, err := c.Stat(s.Seg.Msgids[0])
@@ -159,6 +165,7 @@ func CheckAvailability(ix *share.Index, accts *AccountSet, sample, conns int) (*
 					if err != nil {
 						e := err.Error()
 						ac.Error = &e
+						redo = append(redo, k)
 						mu.Unlock()
 						return
 					}
@@ -177,6 +184,9 @@ func CheckAvailability(ix *share.Index, accts *AccountSet, sample, conns int) (*
 			}()
 		}
 		wg.Wait()
+		if ac.Checked == len(segs) {
+			ac.Error = nil // a connection failed, the others checked every sample
+		}
 		for k := range ok {
 			anywhere[k] = true
 		}

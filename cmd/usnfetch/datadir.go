@@ -23,24 +23,36 @@ func defaultData() string {
 
 // defaultDataFrom: the same, and what chose it, for Settings to say: "env" (USNFETCH_DATA),
 // "portable" (a portable file beside the program), "beside" (settings from an older version
-// there) or "default" (the per-user folder). --data, when given, is "flag" (parseServe).
+// there), "default" (the per-user folder) or "exe" (beside the program: there is no per-user
+// folder). --data, when given, is "flag" (parseServe).
 func defaultDataFrom() (string, string) {
 	if d := os.Getenv("USNFETCH_DATA"); d != "" {
 		return d, "env"
 	}
-	exe := exeDir()
+	exe, usual := exeDir(), usualData()
 	for _, marker := range []string{"portable", "portable.txt", "usnfetch_gui.json"} {
 		if _, err := os.Stat(filepath.Join(exe, marker)); err == nil {
 			if marker == "usnfetch_gui.json" {
+				if usual != "" && samePath(exe, usual) { // the program kept in the usual folder itself
+					return exe, "default"
+				}
 				return exe, "beside"
 			}
 			return exe, "portable"
 		}
 	}
-	if d := userDataDir(); d != "" {
-		return filepath.Join(d, "usnfetch"), "default"
+	if usual != "" {
+		return usual, "default"
 	}
-	return exe, "beside"
+	return exe, "exe"
+}
+
+// usualData: the per-user data folder (%LOCALAPPDATA%\usnfetch and the like), "" when there isn't one.
+func usualData() string {
+	if d := userDataDir(); d != "" {
+		return filepath.Join(d, "usnfetch")
+	}
+	return ""
 }
 
 // userDataDir is the per-user folder for application data, or "" when there isn't one.

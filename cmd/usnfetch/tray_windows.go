@@ -4,7 +4,9 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -165,10 +167,16 @@ func cmdTray(args []string) int {
 	if browser {
 		openBrowser(r.URL)
 	}
-	var restart atomic.Bool
-	r.Web.Restart = func() { restart.Store(true); systray.Quit() }
+	var restart, leaving atomic.Bool // leaving: Quit or Restart was asked for, not Windows ending the session
+	r.Web.Restart = func() { restart.Store(true); leaving.Store(true); systray.Quit() }
 	r.M.Notify = trayNotify // downloads finished or failed, the disk filled up
-	systray.Run(func() { trayMenu(r, o) }, func() {})
+	systray.Run(func() { trayMenu(r, o, &leaving) }, func() {
+		if !leaving.Load() { // signing out or shutting down: Windows may end the process once this returns
+			fmt.Fprintf(os.Stderr, "%s Windows is ending the session: saving the jobs and quitting\n", time.Now().Format("[15:04:05]"))
+			r.stop(time.Second, 4*time.Second)
+			os.Exit(0)
+		}
+	})
 	r.Stop() // checkpoints saved, port and data folder free again
 	if restart.Load() {
 		if err := relaunch(args); err != nil {
@@ -220,7 +228,7 @@ var (
 
 func mbps(bps float64) string { return strconv.FormatFloat(bps/1e6, 'f', 1, 64) + " MB/s" }
 
-func trayMenu(r *running, o serveOpts) {
+func trayMenu(r *running, o serveOpts, leaving *atomic.Bool) {
 	icons := map[string][]byte{"idle": iconIdle, "busy": iconBusy, "paused": iconPaused}
 	shown := "idle"
 	systray.SetIcon(iconIdle)
@@ -321,10 +329,15 @@ func trayMenu(r *running, o serveOpts) {
 				r.Web.Restart()
 				return
 			case <-quit.ClickedCh:
+				leaving.Store(true)
 				systray.Quit()
 				return
 			case err := <-r.Done:
+				if errors.Is(err, http.ErrServerClosed) { // stopped on purpose (Restart or Reset from the web app)
+					return
+				}
 				messageBox(fmt.Sprintf("The usnfetch web server stopped: %v", err), 0x10)
+				leaving.Store(true)
 				systray.Quit()
 				return
 			case <-t.C:

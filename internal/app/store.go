@@ -72,6 +72,18 @@ func (s *Store) SetMeta(k, v string) error {
 // ---- jobs ----
 
 func (s *Store) SaveJobs(jobs []*Job) error {
+	// each job as it is under its own lock: its goroutine changes it while it runs, and
+	// reading a map as it's written stops the whole program
+	docs := make([][]byte, len(jobs))
+	for i, j := range jobs {
+		j.mu.Lock()
+		b, err := json.Marshal(j.persisted())
+		j.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		docs[i] = b
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -80,12 +92,7 @@ func (s *Store) SaveJobs(jobs []*Job) error {
 	}
 	ids := map[string]bool{}
 	for i, j := range jobs {
-		b, err := json.Marshal(j.persisted())
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-		if _, err := tx.Exec("INSERT OR REPLACE INTO jobs VALUES (?, ?, ?)", j.ID, i, string(b)); err != nil {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO jobs VALUES (?, ?, ?)", j.ID, i, string(docs[i])); err != nil {
 			tx.Rollback()
 			return err
 		}

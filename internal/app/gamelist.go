@@ -52,6 +52,7 @@ func splitList(data []byte, root, game, key string) (head, tail []byte, elems []
 	depth := 0
 	var start int64
 	rootEnd := int64(-1)
+	selfClosed := "" // the root written <gameList />: no end tag for the entries to go before
 	var cur *listElem
 	var inKey bool
 	var keyText strings.Builder
@@ -73,6 +74,10 @@ func splitList(data []byte, root, game, key string) (head, tail []byte, elems []
 					return nil, nil, nil, fmt.Errorf("not a %s list (its root is <%s>)", root, t.Name.Local)
 				}
 				head = data[:dec.InputOffset()]
+				if h := bytes.TrimRight(head, " \t\r\n"); bytes.HasSuffix(h, []byte("/>")) {
+					selfClosed = t.Name.Local
+					head = append(bytes.TrimRight(append([]byte{}, h[:len(h)-2]...), " \t\r\n"), '>')
+				}
 			case depth == 2:
 				start = off
 				cur = &listElem{game: strings.EqualFold(t.Name.Local, game), has: map[string]bool{}}
@@ -105,6 +110,9 @@ func splitList(data []byte, root, game, key string) (head, tail []byte, elems []
 	}
 	if head == nil || rootEnd < 0 {
 		return nil, nil, nil, errors.New("the list isn't complete XML")
+	}
+	if selfClosed != "" {
+		return head, append([]byte("</"+selfClosed+">"), data[rootEnd:]...), elems, nil
 	}
 	return head, data[rootEnd:], elems, nil
 }

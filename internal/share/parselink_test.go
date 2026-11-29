@@ -2,6 +2,7 @@ package share
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -19,5 +20,20 @@ func TestParseLinkMsgid(t *testing.T) {
 	l, err := ParseLink("usenet://alt.binaries.test/a@b+<c@d>/f1")
 	if err != nil || len(l.ManifestMsgids) != 2 || l.ManifestMsgids[1] != "c@d" {
 		t.Fatalf("two copies: %+v, %v", l, err)
+	}
+}
+
+// The folder ID names the share's files in the index cache: one with a path or a pattern
+// in it (..\, *) is refused, a real one (hex) reads as it is.
+func TestParseLinkFolderID(t *testing.T) {
+	for _, id := range []string{`..\..\x`, "a*", "a?b", "a.b", "a%5C", strings.Repeat("a", 129)} {
+		if l, err := ParseLink("usenet://alt.binaries.test/a@b/" + id); err == nil {
+			t.Errorf("folder ID %q parsed: %+v", id, l)
+		}
+	}
+	for _, id := range []string{"0123456789abcdef0123456789ABCDEF", "f1", "a-b_c"} {
+		if l, err := ParseLink("usenet://alt.binaries.test/a@b/" + id); err != nil || l.FolderID != id {
+			t.Errorf("folder ID %q: %+v, %v", id, l, err)
+		}
 	}
 }
