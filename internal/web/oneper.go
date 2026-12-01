@@ -42,7 +42,7 @@ func (s *Server) onePerGame(ix *share.Index, sel *selection) (out *selection, ga
 	var prefixes []string
 	covered := map[string]bool{} // system folders now taken game by game
 	for _, sy := range systems {
-		keep, l, err := ix.OnePerGame(sy.Folder, prefer)
+		keep, l, err := ix.OnePerGame(sy.Folder, prefer, s.M.Settings.RegionsOnly)
 		if err != nil {
 			return nil, 0, 0, err
 		}

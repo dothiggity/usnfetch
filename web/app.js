@@ -1484,17 +1484,19 @@ async function reviewDownload(s, sel, done, more = {}) {
   let one = false;
   const filesV = h("div", { class: "v" }, plan.files.toLocaleString()), sizeV = h("div", { class: "v" }, fmtBytes(plan.size));
   const oneNote = h("span", { class: "faint small" });
-  const oneBox = plan.one_can ? h("label", { class: "check", title: "Of each game's regions, revisions and betas, only the best release (with all its discs)" },
+  const regions = (plan.regions || []).join(", ");
+  const oneBox = plan.one_can ? h("label", { class: "check", title: "Of each game's regions, revisions and betas, only the best release (with all its discs)" +
+      (plan.regions_only ? `. Games released in none of ${regions} are left out.` : "") },
     h("input", { type: "checkbox", onchange: async (ev) => {
       one = ev.target.checked;
       let r;
       try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); } catch (e) { fail(e); return; }
       filesV.textContent = r.files.toLocaleString(); sizeV.textContent = fmtBytes(r.size);
       plan.size = r.size;
-      oneNote.textContent = one && r.one ? ` · ${r.one.games.toLocaleString()} games, ${r.one.left_out.toLocaleString()} other release files left out` : "";
+      oneNote.textContent = one && r.one ? ` · ${r.one.games.toLocaleString()} games, ${r.one.left_out.toLocaleString()} files of other ${plan.regions_only ? "releases and regions" : "releases"} left out` : "";
       showSpace();
       if (lib) showTarget();
-    } }), `One copy per game (${(plan.regions || []).join(", ")} first)`, oneNote) : null;
+    } }), `One copy per game (${regions} ${plan.regions_only ? "only" : "first"})`, oneNote) : null;
   async function showTarget() {
     folderPart.classList.toggle("hidden", !!lib); libPart.classList.toggle("hidden", !lib);
     inst = null;
@@ -2825,7 +2827,8 @@ async function pageSettings() {
     // they pick a program to run, so only the machine running usnfetch can change them
     sevenzip_path: h("input", { class: "input", value: s.sevenzip_path || "", placeholder: "empty: found by itself", ...hereOnly() }),
     unrar_path: h("input", { class: "input", value: s.unrar_path || "", placeholder: "empty: found by itself", ...hereOnly() }) };
-  const sws = { verify: sw(s.verify), extract: sw(s.extract), delete_archives: sw(s.delete_archives), extract_standalone: sw(s.extract_standalone), notify: sw(s.notify) };
+  const sws = { verify: sw(s.verify), extract: sw(s.extract), delete_archives: sw(s.delete_archives), extract_standalone: sw(s.extract_standalone), notify: sw(s.notify),
+    regions_only: sw(s.regions_only) };
   const toolLine = () => h("div", { class: "help tool" });
   const tools = { sevenzip_path: toolLine(), unrar_path: toolLine() };
   const showTools = () => {
@@ -2858,6 +2861,7 @@ async function pageSettings() {
       ...field("Delete archives after", sws.delete_archives[1], "Only for sets that extracted cleanly."),
       ...field("Keep free (GB)", d.min_free_gb, "Downloads pause when the download drive gets this full, and carry on by themselves once there's room again. 0 turns it off."),
       ...field("Preferred regions", regionsIn, "For “One copy per game”: of each game's releases, the first region here that it has, best first. Separate them with commas."),
+      ...field("Only these regions", sws.regions_only[1], "“One copy per game” leaves out games that came out in none of them. Games with no region in their name (arcade sets, most disc images) stay."),
       ...field("Windows notifications", sws.notify[1], "From the tray icon when a download finishes or fails, or the disk fills up."),
       ...adv("verify", "Verify SHA-256", sws.verify[1], "Hash each file against the share's index when it completes."),
       ...adv("max_parallel_jobs", "Parallel jobs", d.max_parallel_jobs, "How many downloads run at once."),

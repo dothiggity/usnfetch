@@ -40,6 +40,7 @@ type Settings struct {
 	ScheduleSkip      float64          `json:"schedule_skip"` // scheduled pauses are skipped until then (resumed by hand)
 	Libraries         []Library        `json:"libraries"`     // the devices' game collections a download can go into (library.go)
 	Regions           []string         `json:"regions"`       // one copy per game: the regions to prefer, best first (oneper.go)
+	RegionsOnly       bool             `json:"regions_only"`  // one copy per game: only those regions (a game in none left out)
 }
 
 // DefaultRegions: the regions one copy per game prefers unless told otherwise.

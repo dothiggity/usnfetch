@@ -76,7 +76,9 @@ Settings, the catalog and your downloads stay. The release notes say if anything
   - LaunchBox gets the game in `Games\<Platform>` with its art, and adds it itself
     (Tools → Scan → For Added ROMs).
 - **One copy per game** is a checkbox when you download. The region order is in Settings →
-  Downloads → Preferred regions.
+  Downloads → Preferred regions. Turn on Only these regions there to leave out games that
+  never came out in them: set the regions to USA for USA copies only. Games with no region in
+  their name, like arcade sets, still come.
 - **Pick systems** on a build's page downloads only the systems you tick. Each comes with its
   art, videos, manuals and game list, and the front-end itself always comes along. It knows
   LaunchBox, RetroBat, HyperSpin and Batocera builds. Emulators can be ticked too, and the

@@ -10,7 +10,9 @@ import (
 )
 
 // One copy per game ("1G1R"): of each game's releases in a system folder (regions, revisions,
-// betas), only the best by the regions you prefer, with all of its discs and tracks.
+// betas), only the best by the regions you prefer, with all of its discs and tracks. Or only
+// those regions: a game released in none of them is left out (one with no region in its name
+// stays: arcade sets, most disc images).
 
 // releaseSplit: a disc, track or side tag, which parts of one release have and the release
 // doesn't ("Game (USA) (Disc 2).chd" is part of "Game (USA)").
@@ -39,7 +41,8 @@ var goodToolsBad = regexp.MustCompile(`^(?:[bhotfp][0-9]*[a-z]?|t[+-].*)$`)
 type release struct {
 	key     string
 	files   []GameFile
-	region  int // its best region's place in the preference (len = none of them)
+	region  int  // its best region's place in the preference (len = none of them)
+	tagged  bool // its name has a region
 	lesser  bool
 	rev     float64
 	checked bool // [!]: a verified dump (GoodTools)
@@ -48,6 +51,12 @@ type release struct {
 // BestRelease: of one game's files (GameFiles), those of its best release by the regions in
 // prefer (best first; names as people write them: "USA", "Europe", "Japan", "World"…).
 func BestRelease(files []GameFile, prefer []string) []GameFile {
+	return bestRelease(files, prefer, false)
+}
+
+// bestRelease: BestRelease; only: of its releases in one of those regions or with none in
+// their name, nil if it has none.
+func bestRelease(files []GameFile, prefer []string, only bool) []GameFile {
 	rank := map[string]int{}
 	for i, p := range prefer {
 		w := strings.ToLower(strings.TrimSpace(p))
@@ -83,6 +92,7 @@ func BestRelease(files []GameFile, prefer []string) []GameFile {
 				for _, part := range strings.Split(lt, ",") {
 					part = strings.TrimSpace(part)
 					if reg, ok := releaseRegions[part]; ok {
+						r.tagged = true
 						if i, ok := rank[reg]; ok && i < r.region {
 							r.region = i
 						}
@@ -107,6 +117,15 @@ func BestRelease(files []GameFile, prefer []string) []GameFile {
 		}
 		r.files = append(r.files, f)
 	}
+	if only {
+		var in []string
+		for _, k := range order {
+			if r := by[k]; !r.tagged || r.region < len(prefer) {
+				in = append(in, k)
+			}
+		}
+		order = in
+	}
 	if len(order) == 0 {
 		return nil
 	}
@@ -127,10 +146,11 @@ func BestRelease(files []GameFile, prefer []string) []GameFile {
 	return by[order[0]].files
 }
 
-// OnePerGame: of a system folder's games, the files of each one's best release (BestRelease);
-// and how many files were left out (other regions, revisions, betas). Artwork, game lists and
-// the like aren't games, so they're neither kept nor counted.
-func (ix *Index) OnePerGame(folder string, prefer []string) ([]GameFile, int, error) {
+// OnePerGame: of a system folder's games, the files of each one's best release (BestRelease;
+// only: of those in the preferred regions, leaving out the games with none); and how many
+// files were left out (other regions, revisions, betas). Artwork, game lists and the like
+// aren't games, so they're neither kept nor counted.
+func (ix *Index) OnePerGame(folder string, prefer []string, only bool) ([]GameFile, int, error) {
 	d, err := ix.Dir(folder)
 	if err != nil || d == nil {
 		return nil, 0, err
@@ -183,7 +203,7 @@ func (ix *Index) OnePerGame(folder string, prefer []string) ([]GameFile, int, er
 	var keep []GameFile
 	left := 0
 	for _, k := range keys {
-		best := BestRelease(groups[k], prefer)
+		best := bestRelease(groups[k], prefer, only)
 		keep = append(keep, best...)
 		for _, g := range groups[k] {
 			if g.Folder {

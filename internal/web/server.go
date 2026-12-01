@@ -1528,7 +1528,7 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 		"name": name, "name_auto": nameAuto, "out_dir": outDir, "example": example, "top": top,
 		"extract_default": st.DefaultExtractMode(), "delete_archives": st.DeleteArchives, "min_free_gb": st.MinFreeGB, "archives": arc, "single_examples": singles,
 		"active_jobs": active, "install": install, "libraries": libraryList(st),
-		"one_can": len(sysIn) > 0, "one": one, "regions": st.Regions}, nil
+		"one_can": len(sysIn) > 0, "one": one, "regions": st.Regions, "regions_only": st.RegionsOnly}, nil
 }
 
 // shareSearch: folders and files of an open share matching words, under a folder.
@@ -1868,6 +1868,7 @@ func (s *Server) settingsPut(w http.ResponseWriter, r *http.Request) (any, error
 		st.Schedule = rules
 	}
 	getBool("delete_archives", &st.DeleteArchives)
+	getBool("regions_only", &st.RegionsOnly)
 	if libs != nil {
 		st.Libraries = libs
 	}
