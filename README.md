@@ -77,6 +77,9 @@ Settings, the catalog and your downloads stay. The release notes say if anything
     (Tools → Scan → For Added ROMs).
 - **One copy per game** is a checkbox when you download. The region order is in Settings →
   Downloads → Preferred regions.
+- **Pick systems** on a build's page downloads only the systems you tick. Each comes with its
+  art, videos, manuals and game list, and the front-end itself always comes along. Emulators
+  can be ticked too. For LaunchBox, the ones your systems use are ticked for you.
 - **Providers** with the same priority download together. A lower one (bigger number) only
   fills in what the others are missing, which is what you want for a block account.
 - **Advanced settings** stay hidden until you turn on Show advanced at the top of Settings.

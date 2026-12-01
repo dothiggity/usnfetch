@@ -282,6 +282,9 @@ func pickedLabel(sel *selection) string {
 	if sel.sel == nil {
 		return ""
 	}
+	if sel.label != "" {
+		return sel.label
+	}
 	nf, nx := len(sel.folders), len(sel.exact)
 	switch {
 	case nf == 1 && nx == 0:

@@ -89,13 +89,13 @@ type Job struct {
 	removeFiles bool
 	doneCount   int64
 	exact       map[string]bool
-	prefixes    []string
-	pauseStop   bool         // stopped by a pause: goes back to the queue
-	holdStop    bool         // paused on its own: waits in the queue, as "paused", until resumed
-	userStop    bool         // stopped with Stop: ends "stopped", whatever paused it before or quits after
-	moved       int64        // bytes its finished tasks moved this run (setTask): its speed goes by these
-	seen        []byteSample // what it had moved, as it's looked at while downloading (jobRate)
-	meter       *share.Meter // fetching the share's index (before planning): how far
+	prefixes    map[string]bool // FileSel's folders ("dir/"), for Wants
+	pauseStop   bool            // stopped by a pause: goes back to the queue
+	holdStop    bool            // paused on its own: waits in the queue, as "paused", until resumed
+	userStop    bool            // stopped with Stop: ends "stopped", whatever paused it before or quits after
+	moved       int64           // bytes its finished tasks moved this run (setTask): its speed goes by these
+	seen        []byteSample    // what it had moved, as it's looked at while downloading (jobRate)
+	meter       *share.Meter    // fetching the share's index (before planning): how far
 }
 
 // addBytes: more of the job is done (a file finished, or found already there).
@@ -215,10 +215,10 @@ func (j *Job) Wants(path string) bool {
 		return true
 	}
 	if j.exact == nil {
-		j.exact = map[string]bool{}
+		j.exact, j.prefixes = map[string]bool{}, map[string]bool{}
 		for _, s := range j.FileSel {
 			if strings.HasSuffix(s, "/") {
-				j.prefixes = append(j.prefixes, s)
+				j.prefixes[s] = true
 			} else {
 				j.exact[s] = true
 			}
@@ -231,8 +231,10 @@ func (j *Job) Wants(path string) bool {
 	if j.exact[p] { // a library job's files are named with / (Job.Dest)
 		return true
 	}
-	for _, pre := range j.prefixes {
-		if strings.HasPrefix(p, pre) {
+	// in a selected folder: each folder the file is in, looked up (a pick of systems can
+	// have hundreds of folders, and a build millions of files)
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' && j.prefixes[p[:i+1]] {
 			return true
 		}
 	}

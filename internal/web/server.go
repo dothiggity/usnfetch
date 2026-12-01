@@ -837,6 +837,7 @@ func (s *Server) routes() {
 	s.biosRoutes()
 	s.resetRoutes()
 	s.libraryRoutes()
+	s.systemRoutes()
 
 	// shares
 	s.api("POST /api/shares/open", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -1337,9 +1338,15 @@ type selection struct {
 	exact   []string // selected files not inside a selected folder
 	count   int64
 	size    int64
+	label   string // what was picked, in words ("" = say it from the files and folders)
 }
 
+// resolveSel: what a request picked of a share: files and folders ("paths", "folders"), or
+// systems and emulators ("systems", "emulators": systems.go).
 func (s *Server) resolveSel(ix *share.Index, b map[string]any) (*selection, error) {
+	if _, ok := b["systems"]; ok {
+		return pickSystems(ix, strList(b["systems"]), strList(b["emulators"]))
+	}
 	sum, err := ix.Summary()
 	if err != nil {
 		return nil, err

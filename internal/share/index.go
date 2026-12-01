@@ -432,6 +432,9 @@ type Index struct {
 	dc          *dirCache   // folder paths for search (search.go), loaded on first use
 	sdb         *sql.DB     // read-only pool for search scans, opened with dc
 	tree        atomic.Bool // the folder tree is built (seen once: it never goes away)
+	partsMu     sync.Mutex
+	parts       *Parts // SystemParts, worked out once (parts.go)
+	partsDone   bool
 }
 
 var errIndex = errors.New("index file is incomplete or from another version")

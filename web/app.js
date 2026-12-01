@@ -1437,7 +1437,7 @@ async function reviewDownload(s, sel, done, more = {}) {
   const picked = more.picked || (sel ? basket.list(s.id) : []);
   const pickedList = picked.length ? h("details", { class: "picklist" }, h("summary", {}, `Show the ${picked.length.toLocaleString()} selected item${picked.length === 1 ? "" : "s"}`),
     h("div", { class: "pl" }, picked.slice(0, 500).map(([p, m]) => h("div", { class: "pr" }, icon(m.folder ? "folder" : "file"), h("span", { class: "pp", title: p }, p || "All files"),
-      h("span", { class: "faint" }, m.folder ? `${(m.count || 0).toLocaleString()} files · ${fmtBytes(m.size)}` : fmtBytes(m.size)))),
+      h("span", { class: "faint" }, m.folder ? `${(m.count || 0).toLocaleString()} file${m.count === 1 ? "" : "s"} · ${fmtBytes(m.size)}` : fmtBytes(m.size)))),
     picked.length > 500 ? h("div", { class: "faint small" }, `and ${picked.length - 500} more`) : null)) : null;
   // Save to: the download folder, or one of your libraries (Settings → Libraries): there each
   // game goes into the device's folder for its system, BIOS files into its BIOS folder
@@ -1530,6 +1530,88 @@ async function reviewDownload(s, sel, done, more = {}) {
   } }] });
 }
 
+// pickSystemsDialog: some of a build's systems, each with what goes with it (artwork, videos,
+// manuals, its game list), the emulators they need, and the front-end itself; then the usual
+// review (systems.go). The picks are kept for the share, for next time.
+async function pickSystemsDialog(s) {
+  const box = h("div", { class: "stack" }, h("div", { class: "muted" }, h("span", { class: "spin" }), " Working out what goes with each system…"));
+  let go = null;
+  const close = modal({ title: "Pick systems", wide: true, body: box, actions: [{ label: "Cancel" },
+    { label: "Review & download…", kind: "primary", ref: (b) => { go = b; b.disabled = true; }, run: () => { review(); return false; } }] });
+  let r;
+  try { r = await api(`/shares/${s.id}/systems`); } catch (e) { close(); fail(e); return; }
+  if (!r.systems.length) { put(box, h("div", { class: "note" }, "This build has no systems to pick from.")); return; }
+  const systems = [...r.systems].sort((a, b) => a.name.localeCompare(b.name));
+  const byFolder = Object.fromEntries(r.systems.map((x) => [x.folder, x]));
+  const kept = store.get("pick." + s.id, null);
+  const picked = new Set((kept && kept.systems || []).filter((f) => byFolder[f]));
+  const emuOn = new Set();
+  let emuAuto = !(kept && kept.emulators);   // the emulators follow the systems until one is changed by hand
+  if (!emuAuto) for (const f of kept.emulators) if (r.emulators.some((e) => e.folder === f)) emuOn.add(f);
+  const autoEmus = () => {
+    emuOn.clear();
+    for (const e of r.emulators) if (!r.emulators_known || !e.systems.length || e.systems.some((f) => picked.has(f))) emuOn.add(e.folder);
+  };
+  if (emuAuto) autoEmus();
+  const base = r.base ? r.base.split("/").pop() : "";
+  const names = (folders) => { const n = folders.map((f) => (byFolder[f] || {}).name || f.split("/").pop()); return n.length > 3 ? `${n.slice(0, 3).join(", ")} and ${n.length - 3} more` : n.join(", "); };
+  const row = (on, onchange, name, sub, n, size) => h("label", {}, h("input", { type: "checkbox", checked: on, onchange }),
+    h("span", { class: "nm" }, name, sub ? h("span", { class: "faint" }, sub) : null), n != null ? h("span", { class: "n" }, n) : null, h("span", { class: "n z" }, fmtBytes(size)));
+
+  const filt = h("input", { class: "input", type: "search", placeholder: "Filter systems…", oninput: () => drawSystems() });
+  const sysBox = h("div", { class: "syspick" }), emuBox = h("div", { class: "syspick short" }), sums = h("div");
+  const shown = () => { const w = filt.value.trim().toLowerCase(); return systems.filter((x) => !w || `${x.name} ${x.folder.split("/").pop()}`.toLowerCase().includes(w)); };
+  const setAll = (on) => { for (const x of shown()) on ? picked.add(x.folder) : picked.delete(x.folder); changed(); };
+  function drawSystems() {
+    const list = shown();
+    put(sysBox, list.length ? list.map((x) => {
+      const own = x.folder.split("/").pop();   // a LaunchBox platform's own name, when it's shown by another
+      return row(picked.has(x.folder), (ev) => { ev.target.checked ? picked.add(x.folder) : picked.delete(x.folder); changed(false); },
+        x.name, own.toLowerCase() !== x.name.toLowerCase() ? own : "", `${x.games.toLocaleString()} game${x.games === 1 ? "" : "s"}`, x.size);
+    }) : h("div", { class: "faint small", style: { padding: "8px 11px" } }, "No system matches that."));
+  }
+  function drawEmus() {
+    put(emuBox, r.emulators.map((e) => row(emuOn.has(e.folder), (ev) => { emuAuto = false; ev.target.checked ? emuOn.add(e.folder) : emuOn.delete(e.folder); changed(false); },
+      e.name, r.emulators_known ? (e.systems.length ? "for " + names(e.systems) : "no platform uses it") : "", null, e.size)));
+  }
+  function drawSums() {
+    let sys = 0, sysFiles = 0, emu = 0;
+    for (const f of picked) { sys += byFolder[f].size; sysFiles += byFolder[f].files; }
+    for (const e of r.emulators) if (emuOn.has(e.folder)) emu += e.size;
+    put(sums, h("div", { class: "facts" },
+      h("div", {}, h("div", { class: "k" }, "Systems"), h("div", { class: "v" }, `${picked.size} of ${r.systems.length}`), h("div", { class: "s faint" }, fmtBytes(sys))),
+      h("div", {}, h("div", { class: "k" }, "Emulators"), h("div", { class: "v" }, `${emuOn.size} of ${r.emulators.length}`), h("div", { class: "s faint" }, fmtBytes(emu))),
+      h("div", {}, h("div", { class: "k" }, "Download"), h("div", { class: "v" }, fmtBytes(sys + emu + r.rest)), h("div", { class: "s faint" }, `of ${fmtBytes(r.size)}`))));
+    go.disabled = !picked.size;
+    go.title = picked.size ? "" : "Tick the systems you want";
+  }
+  function changed(redraw = true) {
+    if (emuAuto) { autoEmus(); drawEmus(); } else if (redraw) drawEmus();
+    if (redraw) drawSystems();
+    drawSums();
+    store.set("pick." + s.id, { systems: [...picked], emulators: emuAuto ? null : [...emuOn] });
+  }
+  function review() {
+    const sel = { systems: [...picked], emulators: [...emuOn] };
+    const items = [...picked].map((f) => [byFolder[f].name, { folder: true, size: byFolder[f].size, count: byFolder[f].files }])
+      .concat(r.emulators.filter((e) => emuOn.has(e.folder)).map((e) => [`${e.name} (emulator)`, { folder: true, size: e.size, count: e.files }]))
+      .concat([[`${base || "The build"} itself and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
+    reviewDownload(s, sel, () => close(), { picked: items }).catch(fail);
+  }
+  drawSystems(); drawEmus();
+  put(box,
+    h("div", { class: "muted" }, "Each system comes with its games, artwork, videos, manuals and game list. ",
+      `${base || "The build"} itself and the rest (themes, BIOS files, playlists: ${fmtBytes(r.rest)}) always come along.`),
+    sums,   // in view while ticking: the lists scroll in their own boxes
+    h("div", { class: "syspick-head" }, filt, h("button", { class: "btn sm", type: "button", onclick: () => setAll(true) }, "All"), h("button", { class: "btn sm", type: "button", onclick: () => setAll(false) }, "None")),
+    sysBox,
+    r.emulators.length ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Emulators"),
+      h("div", { class: "help" }, r.emulators_known ? `Ticked for the systems you pick, from ${base || "the build"}'s emulator list. Change any of them.` : "All ticked: the build doesn't say which systems use which. Untick the ones you won't need."),
+      emuBox) : null);
+  drawSums();
+  setTimeout(() => filt.focus(), 30);
+}
+
 // ---------------------------------------------------------------- share browser
 const loneTop = new Map();   // share id -> its one top folder (a share that is a single folder starts inside it)
 
@@ -1604,10 +1686,13 @@ async function renderShare(s, path) {
   if (basket.all[sid] && basket.all[sid].title !== shareTitle(s)) { basket.all[sid].title = shareTitle(s); basket.save(); }
   // the whole build is rarely what's wanted: a plain button; the dock's Review & download is the main one
   const allBtn = h("button", { class: "btn", onclick: () => reviewDownload(s, null).catch(fail) }, icon("download"), "Download all…");
+  // a build of many systems: a few of them, with their artwork and emulators
+  const pickBtn = (info.inside || []).length >= 2 ? h("button", { class: "btn", title: "Download some of this build's systems, with what goes with them",
+    onclick: () => pickSystemsDialog(s).catch(fail) }, icon("check"), "Pick systems…") : null;
   const addBtn = cat ? null : h("button", { class: "btn", title: "Keep this share in the catalog", onclick: async () => {
     try { await api("/catalog/add", { body: { sid } }); toast("Added to the catalog", "ok"); addBtn.remove(); s = await api("/shares/" + sid); } catch (e) { fail(e); }
   } }, icon("plus"), "Add to catalog");
-  toolbar(addBtn, h("button", { class: "btn adv", onclick: () => runCheck(64) }, icon("pulse"), "Check availability"), allBtn);
+  toolbar(addBtn, h("button", { class: "btn adv", onclick: () => runCheck(64) }, icon("pulse"), "Check availability"), pickBtn, allBtn);
 
   const summary = h("div", { class: "sharesum" });
   const dock = h("div", { class: "selbar dock hidden" });
@@ -1836,7 +1921,7 @@ async function renderShare(s, path) {
       h("button", { class: "btn primary", onclick: () => reviewDownload(s, basket.body(sid), () => basket.clear(sid)).catch(fail) }, icon("download"), "Review & download…")),
     drawer ? h("div", { class: "drawer" }, basket.list(sid).map(([p, m]) => h("div", { class: "pr" }, icon(m.folder ? "folder" : "file"),
       h("a", { class: "pp", href: "#", title: p, onclick: (ev) => { ev.preventDefault(); goFolder(m.folder ? p : parentOf(p)); } }, p || "All files"),
-      h("span", { class: "faint nowrap" }, m.folder ? `${(m.count || 0).toLocaleString()} files · ${fmtBytes(m.size)}` : fmtBytes(m.size)),
+      h("span", { class: "faint nowrap" }, m.folder ? `${(m.count || 0).toLocaleString()} file${m.count === 1 ? "" : "s"} · ${fmtBytes(m.size)}` : fmtBytes(m.size)),
       h("button", { class: "btn ghost icon sm", title: "Take out of the selection", onclick: () => basket.remove(sid, p) }, icon("x"))))) : null);
   }
   page.onBasket = refreshSel;
