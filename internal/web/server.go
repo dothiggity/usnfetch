@@ -1345,7 +1345,8 @@ type selection struct {
 // systems and emulators ("systems", "emulators": systems.go).
 func (s *Server) resolveSel(ix *share.Index, b map[string]any) (*selection, error) {
 	if _, ok := b["systems"]; ok {
-		return pickSystems(ix, strList(b["systems"]), strList(b["emulators"]))
+		_, some := b["extras"] // without it, all of them
+		return pickSystems(ix, s.shareReader(ix), strList(b["systems"]), strList(b["emulators"]), strList(b["extras"]), !some)
 	}
 	sum, err := ix.Summary()
 	if err != nil {

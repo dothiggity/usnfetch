@@ -8,18 +8,25 @@ import (
 )
 
 // Picking systems: what of a build goes with each of its systems, so a download can take a
-// few of them. A system's games folder is its own; so is every folder named like it in a
-// folder laid out one per system (LaunchBox's Images/<platform>, Videos/<platform> and
-// Manuals/<platform>, EmulationStation's downloaded_media/<system> and game lists), and
-// every file named like it among files laid out one per system (LaunchBox's
-// Data/Platforms/<platform>.xml, which lists the platform's games). The emulators folder
-// beside the games folder goes emulator by emulator. The rest (the front-end itself, its
-// themes, BIOS files, playlists) goes with any pick.
+// few of them. A system's own folder is its (its games; HyperSpin's Arcade/<system>, games in
+// its Roms folder); so is every folder named like it in a folder laid out one per system
+// (LaunchBox's Images/<platform>, Videos/<platform> and Manuals/<platform>; HyperSpin's
+// Databases/<system>, Media/<system> and RocketLauncher's settings and media;
+// EmulationStation's saves, downloaded_media/<system> and game lists), and every file named
+// like it among files laid out one per system (LaunchBox's Data/Platforms/<platform>.xml,
+// which lists the platform's games). The emulators folder beside the games goes emulator by
+// emulator. Big folders that go with no system (another collection of games, say) get a
+// tick of their own. The rest (the front-end itself, its themes, BIOS files, playlists) goes
+// with any pick.
 //
 // "Laid out one per system": every one of a folder's subfolders (or files) is named like one
 // of the build's systems (Manuals often has only a few), or at least two are and they're at
 // least 30% of them. A folder that happens to hold one among others (an emulator called MAME
 // beside a MAME games folder) isn't.
+//
+// The front-end's own settings say more where the build has them (frontends.go): the names
+// LaunchBox gives platforms whose games folder is named otherwise ("Arcade (MAME)", games in
+// Games/Arcade), and which systems use which emulator (LaunchBox, RetroBat, HyperSpin).
 
 // SystemPart is a system of a build and everything of the build that goes with it.
 type SystemPart struct {
@@ -32,7 +39,16 @@ type SystemPart struct {
 
 // EmulatorPart is one emulator's folder.
 type EmulatorPart struct {
-	Name   string `json:"name"`
+	Name    string   `json:"name"`
+	Folder  string   `json:"folder"`
+	Size    int64    `json:"size"`
+	Files   int64    `json:"files"`
+	Systems []string `json:"systems"` // the folders of the systems that use it (when Parts.UsesKnown)
+	Also    []string `json:"also"`    // what else the front-end has use it, by its name (a platform with its games in the emulator's folder)
+}
+
+// ExtraPart is a big folder that goes with no system: a tick of its own.
+type ExtraPart struct {
 	Folder string `json:"folder"`
 	Size   int64  `json:"size"`
 	Files  int64  `json:"files"`
@@ -42,16 +58,37 @@ type EmulatorPart struct {
 type Parts struct {
 	Systems   []SystemPart
 	Emulators []EmulatorPart
-	EmuDir    string // the emulators folder ("" when there is none)
-	Base      string // the folder holding the games folder ("LaunchBox", "RetroBat"; "" = the share's top)
-	Size      int64  // the whole share
+	Extras    []ExtraPart // biggest first
+	EmuDir    string      // the emulators folder ("" when there is none)
+	Base      string      // the front-end's folder ("LaunchBox", "RetroBat"; "" = the share's top)
+	Frontend  string      // LaunchBox, RetroBat, HyperSpin, Batocera; "" when not known
+	UsesKnown bool        // the build says which systems use each emulator
+	Size      int64       // the whole share
 	Files     int64
 }
+
+// ReadFile reads one of the build's files whole, if it's at most max bytes; nil and no error
+// when the build has no such file (or it can't be read without downloading the share's index).
+type ReadFile func(p string, max int64) ([]byte, error)
 
 // laidOut: that many of a folder's subfolders (or files) named like systems, of that many,
 // make it a folder laid out one per system.
 func laidOut(matches, of int64) bool {
 	return matches >= 1 && matches == of || matches >= 2 && matches*10 >= of*3
+}
+
+// laidOutIn: laidOut for folder p of a build whose front-end is in base, stricter away from
+// it: there one or two folders named like systems are just names (a game's "script/arcade").
+// One alone counts near the front-end's own folders (its Manuals with one platform's).
+func laidOutIn(p, base string, matches, of int64) bool {
+	if !laidOut(matches, of) {
+		return false
+	}
+	if !within(p, base) {
+		return matches >= 3
+	}
+	rel := strings.TrimPrefix(strings.TrimPrefix(p, base), "/")
+	return matches >= 2 || rel == "" || strings.Count(rel, "/") < 2
 }
 
 // within: p is folder a, or in it ("" holds everything).
@@ -64,46 +101,60 @@ func parentOf(p string) string {
 	return ""
 }
 
+// homeOf: a system's own folder: its games folder, or the folder that's in for HyperSpin
+// ("Arcade/Sony Playstation 2", the games in its Roms).
+func homeOf(sy System) string {
+	if b := strings.ToLower(path.Base(sy.Folder)); (b == "roms" || b == "games") && strings.Contains(sy.Folder, "/") {
+		return parentOf(sy.Folder)
+	}
+	return sy.Folder
+}
+
 // SystemParts cuts the build up by system (see above); nil when it has fewer than two
-// systems (nothing to pick from). Worked out once per index: the dialog and the download
-// that follows it use the same cut. Read only.
-func (ix *Index) SystemParts() (*Parts, error) {
+// systems (nothing to pick from). read gets the front-end's settings files. Worked out once
+// per index, unless reading one failed: the dialog and the download that follows it use the
+// same cut. Read only.
+func (ix *Index) SystemParts(read ReadFile) (*Parts, error) {
 	ix.partsMu.Lock()
 	defer ix.partsMu.Unlock()
 	if ix.partsDone {
 		return ix.parts, nil
 	}
-	pt, err := ix.systemParts()
-	if err == nil {
+	pt, whole, err := ix.systemParts(read)
+	if err == nil && whole {
 		ix.parts, ix.partsDone = pt, true
 	}
 	return pt, err
 }
 
-func (ix *Index) systemParts() (*Parts, error) {
+// tdir: a folder of the tree, as systemParts goes through it.
+type tdir struct {
+	did                 int64
+	name, path          string
+	size, count, nfiles int64
+}
+
+// whole: false when a front-end's settings file couldn't be read (worth another go).
+func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	systems, err := ix.Inside()
 	if err != nil || len(systems) < 2 {
-		return nil, err
-	}
-	type dir struct {
-		did                 int64
-		name, path          string
-		size, count, nfiles int64
+		return nil, true, err
 	}
 	rows, err := ix.db.Query("SELECT did, parent, name, path, size, count, nfiles FROM dirs")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var dirs []dir
+	var dirs []tdir
 	kids := map[int64][]int{}
+	at := map[string]int{} // path -> its folder
 	root := -1
 	for rows.Next() {
-		var d dir
+		var d tdir
 		var parent, size, count, nfiles sql.NullInt64
 		var name, p sql.NullString
 		if err := rows.Scan(&d.did, &parent, &name, &p, &size, &count, &nfiles); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, false, err
 		}
 		d.name, d.path, d.size, d.count, d.nfiles = name.String, p.String, size.Int64, count.Int64, nfiles.Int64
 		if d.did == 0 {
@@ -111,30 +162,47 @@ func (ix *Index) systemParts() (*Parts, error) {
 		} else {
 			kids[parent.Int64] = append(kids[parent.Int64], len(dirs))
 		}
+		at[d.path] = len(dirs)
 		dirs = append(dirs, d)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if root < 0 {
-		return nil, nil
+		return nil, true, nil
 	}
 
-	// the games folder ("roms", "Games": never the share's top) and the folder it's in
-	gamesRoot := parentOf(systems[0].Folder)
-	pt := &Parts{Size: dirs[root].size, Files: dirs[root].count, Base: parentOf(gamesRoot)}
-	byKey := map[string]int{} // a system folder's name, lower case -> its part
-	byPath := map[string]int{}
+	pt = &Parts{Size: dirs[root].size, Files: dirs[root].count}
+	homes := map[string]int{} // a system's own folder -> its part
+	roots := map[string]int{} // folders holding systems' own folders -> how many
 	for i, sy := range systems {
 		pt.Systems = append(pt.Systems, SystemPart{System: sy})
-		byKey[strings.ToLower(path.Base(sy.Folder))] = i
-		byPath[sy.Folder] = i
+		homes[homeOf(sy)] = i
+		roots[parentOf(homeOf(sy))]++
 	}
-	// the emulators folder: beside the games folder or above it, not in it (the largest, if more)
+	gamesAt, most := "", -1 // the folder holding the most of them
+	for r, n := range roots {
+		if n > most || n == most && r < gamesAt {
+			gamesAt, most = r, n
+		}
+	}
+	inHome := func(p string) bool {
+		for q := p; ; q = parentOf(q) {
+			if _, ok := homes[q]; ok {
+				return true
+			}
+			if q == "" {
+				return false
+			}
+		}
+	}
+	pt.Frontend, pt.Base = ix.frontend(dirs, kids, at, gamesAt)
+
+	// the emulators folder: beside the games or above them, not in a system's (the largest, if more)
 	emu := -1
 	for i, d := range dirs {
-		if d.did != 0 && strings.EqualFold(d.name, "emulators") && within(pt.Base, parentOf(d.path)) && !within(gamesRoot, d.path) &&
+		if d.did != 0 && strings.EqualFold(d.name, "emulators") && within(gamesAt, parentOf(d.path)) && !inHome(d.path) &&
 			(emu < 0 || d.size > dirs[emu].size) {
 			emu = i
 		}
@@ -150,18 +218,51 @@ func (ix *Index) systemParts() (*Parts, error) {
 		})
 	}
 
-	take := func(sys int, d dir) {
+	// what the front-end's settings say: other names of systems, and which use each emulator
+	fe := frontendInfo(pt, at, read)
+	whole = fe.whole
+	byKey := map[string]int{} // a system's folder name (or another name for it), lower case -> its part
+	for i, sp := range pt.Systems {
+		byKey[strings.ToLower(path.Base(homeOf(sp.System)))] = i
+	}
+	for name, folder := range fe.aliases {
+		for i, sp := range pt.Systems {
+			if _, taken := byKey[strings.ToLower(name)]; !taken && sp.Folder == folder {
+				byKey[strings.ToLower(name)] = i
+			}
+		}
+	}
+	if fe.uses != nil {
+		pt.UsesKnown = true
+		for i := range pt.Emulators {
+			e := &pt.Emulators[i]
+			e.Systems, e.Also = append([]string{}, fe.uses[e.Folder]...), append([]string{}, fe.also[e.Folder]...)
+			sort.Strings(e.Systems)
+			sort.Strings(e.Also)
+		}
+	}
+
+	take := func(sys int, d tdir) {
 		p := &pt.Systems[sys]
 		p.Folders = append(p.Folders, d.path)
 		p.Size += d.size
 		p.Files += d.count
 	}
-	// a folder holding the games or emulators folder is never one system's
-	holds := func(p string) bool { return within(gamesRoot, p) || (pt.EmuDir != "" && within(pt.EmuDir, p)) }
-	var lists []int // folders whose own files might be laid out one per system
+	// a folder holding the systems' folders or the emulators folder is never one system's
+	holds := func(p string) bool {
+		for r := range roots {
+			if within(r, p) {
+				return true
+			}
+		}
+		return pt.EmuDir != "" && within(pt.EmuDir, p)
+	}
+	var lists []int   // folders whose own files might be laid out one per system
+	var visited []int // folders that go with no system (some of what's in them might)
 	var visit func(i int)
 	visit = func(i int) {
 		d := dirs[i]
+		visited = append(visited, i)
 		if d.nfiles >= 2 && d.nfiles <= 5000 {
 			lists = append(lists, i)
 		}
@@ -169,12 +270,12 @@ func (ix *Index) systemParts() (*Parts, error) {
 		if d.path == pt.EmuDir && pt.EmuDir != "" {
 			return // emulator by emulator
 		}
-		if d.path == gamesRoot {
+		if _, ok := roots[d.path]; ok {
 			for _, k := range ks {
-				if sys, ok := byPath[dirs[k].path]; ok {
+				if sys, ok := homes[dirs[k].path]; ok {
 					take(sys, dirs[k])
 				} else {
-					visit(k) // its BIOS or artwork folder: the rest
+					visit(k) // its BIOS or artwork folder, the front-end's own: the rest
 				}
 			}
 			return
@@ -185,7 +286,7 @@ func (ix *Index) systemParts() (*Parts, error) {
 				m++
 			}
 		}
-		perSystem := laidOut(m, int64(len(ks)))
+		perSystem := laidOutIn(d.path, pt.Base, m, int64(len(ks)))
 		for _, k := range ks {
 			if sys, ok := byKey[strings.ToLower(dirs[k].name)]; ok && perSystem && !holds(dirs[k].path) {
 				take(sys, dirs[k])
@@ -195,55 +296,145 @@ func (ix *Index) systemParts() (*Parts, error) {
 		}
 	}
 	visit(root)
+	if err := ix.systemFiles(pt, dirs, lists, byKey); err != nil {
+		return nil, false, err
+	}
+	pt.Extras = extras(pt, dirs, kids, visited)
+	return pt, whole, nil
+}
 
-	// files named like systems, among files laid out that way
+// systemFiles: files named like systems, among files laid out that way. A big build has a
+// million files in these folders: their names come from the folder index alone, in the
+// file's order (anything more reads every file's row, seconds), and only the systems' files
+// are looked up.
+func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[string]int) error {
+	found := map[int64]map[string]int{} // a folder laid out per system -> its systems' files -> the system
+	sort.Slice(lists, func(i, j int) bool { return dirs[lists[i]].did < dirs[lists[j]].did })
 	for start := 0; start < len(lists); start += 500 {
 		part := lists[start:min(start+500, len(lists))]
 		args := make([]any, len(part))
-		nfiles := map[int64]int64{}
+		in := map[int64]tdir{}
 		for k, i := range part {
 			args[k] = dirs[i].did
-			nfiles[dirs[i].did] = dirs[i].nfiles
+			in[dirs[i].did] = dirs[i]
 		}
-		ph := strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")
-		rows, err := ix.db.Query("SELECT df.did, df.name, f.path, f.size FROM dir_files df JOIN files f ON f.fid = df.fid WHERE df.did IN ("+ph+")", args...)
+		rows, err := ix.db.Query("SELECT did, name FROM dir_files WHERE did IN ("+marks(len(part))+")", args...)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		type hit struct {
-			sys  int
-			path string
-			size int64
-		}
-		hits := map[int64][]hit{}
+		hits := map[int64]map[string]int{}
 		for rows.Next() {
 			var did int64
-			var name, p sql.NullString
-			var size sql.NullInt64
-			if err := rows.Scan(&did, &name, &p, &size); err != nil {
+			var name sql.NullString
+			if err := rows.Scan(&did, &name); err != nil {
 				rows.Close()
-				return nil, err
+				return err
 			}
 			ext := path.Ext(name.String)
 			if sys, ok := byKey[strings.ToLower(strings.TrimSuffix(name.String, ext))]; ok && ext != "" {
-				hits[did] = append(hits[did], hit{sys, p.String, size.Int64})
+				if hits[did] == nil {
+					hits[did] = map[string]int{}
+				}
+				hits[did][name.String] = sys
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		for did, hs := range hits {
-			if !laidOut(int64(len(hs)), nfiles[did]) {
-				continue
-			}
-			for _, h := range hs {
-				p := &pt.Systems[h.sys]
-				p.Paths = append(p.Paths, h.path)
-				p.Size += h.size
-				p.Files++
+			if d := in[did]; laidOutIn(d.path, pt.Base, int64(len(hs)), d.nfiles) {
+				found[did] = hs
 			}
 		}
 	}
-	return pt, nil
+	for did, hs := range found {
+		names := make([]any, 0, len(hs))
+		for n := range hs {
+			names = append(names, n)
+		}
+		for start := 0; start < len(names); start += 500 {
+			part := names[start:min(start+500, len(names))]
+			rows, err := ix.db.Query("SELECT df.name, f.path, f.size FROM dir_files df JOIN files f ON f.fid = df.fid WHERE df.did = ? AND df.name IN ("+marks(len(part))+")",
+				append([]any{did}, part...)...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var name, p sql.NullString
+				var size sql.NullInt64
+				if err := rows.Scan(&name, &p, &size); err != nil {
+					rows.Close()
+					return err
+				}
+				sp := &pt.Systems[hs[name.String]]
+				sp.Paths = append(sp.Paths, p.String)
+				sp.Size += size.Int64
+				sp.Files++
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range pt.Systems {
+		sort.Strings(pt.Systems[i].Paths)
+	}
+	return nil
+}
+
+// marks: n SQL placeholders, "?,?,?".
+func marks(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
+
+// extras: the big folders that go with no system and hold nothing that does (TeknoParrot's
+// games beside a LaunchBox; a front-end's second collection), biggest first, at most 8: at
+// least 10 GB and 0.5% of the build. One holding two or more that big is offered as those.
+func extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []int) []ExtraPart {
+	held := map[string]bool{} // folders holding something that goes with a system or is an emulator
+	hold := func(p string) {
+		for !held[p] {
+			held[p] = true
+			if p == "" {
+				return
+			}
+			p = parentOf(p)
+		}
+	}
+	for _, sp := range pt.Systems {
+		for _, f := range sp.Folders {
+			hold(f)
+		}
+		for _, p := range sp.Paths {
+			hold(parentOf(strings.Trim(strings.ReplaceAll(p, "\\", "/"), "/")))
+		}
+	}
+	if pt.EmuDir != "" {
+		hold(pt.EmuDir)
+	}
+	least := max(10e9, pt.Size/200)
+	var out []ExtraPart
+	var offer func(i int)
+	offer = func(i int) {
+		var big []int
+		for _, k := range kids[dirs[i].did] {
+			if dirs[k].size >= least {
+				big = append(big, k)
+			}
+		}
+		if len(big) >= 2 {
+			for _, k := range big {
+				offer(k)
+			}
+			return
+		}
+		out = append(out, ExtraPart{Folder: dirs[i].path, Size: dirs[i].size, Files: dirs[i].count})
+	}
+	for _, i := range visited {
+		if d := dirs[i]; d.did != 0 && !held[d.path] && held[parentOf(d.path)] && d.size >= least {
+			offer(i)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Size > out[j].Size })
+	return out[:min(len(out), 8)]
 }

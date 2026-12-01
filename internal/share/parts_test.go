@@ -1,0 +1,222 @@
+package share
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// testBuild: an index of these files (path -> size; 0 for 1 byte).
+func testBuild(t *testing.T, files map[string]int64) *Index {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "f-1.usnindex")
+	b, err := NewBuilder(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for f := range files {
+		paths = append(paths, f)
+	}
+	sort.Strings(paths)
+	d := &Doc{SegSize: 100}
+	for i, f := range paths {
+		d.Files = append(d.Files, FileRec{FileID: fmt.Sprint("f", i), Path: f, Size: max(1, files[f]), Segments: []int64{int64(i)}})
+	}
+	if err := b.ApplyDoc(d, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	ix, err := OpenIndex(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ix.Close() })
+	if err := ix.EnsureTree(nil); err != nil {
+		t.Fatal(err)
+	}
+	return ix
+}
+
+// testReader reads files from a map, as a build's settings files.
+func testReader(files map[string]string) ReadFile {
+	return func(p string, max int64) ([]byte, error) {
+		if s, ok := files[p]; ok {
+			return []byte(s), nil
+		}
+		return nil, nil
+	}
+}
+
+// partsOf: each system's folders and files, and each emulator's systems, in words.
+func partsOf(pt *Parts) string {
+	var l []string
+	for _, sp := range pt.Systems {
+		folders := append([]string{}, sp.Folders...)
+		sort.Strings(folders)
+		l = append(l, sp.Folder+": "+strings.Join(append(folders, sp.Paths...), ", "))
+	}
+	sort.Strings(l)
+	for _, e := range pt.Emulators {
+		also := ""
+		if len(e.Also) > 0 {
+			also = " (also " + strings.Join(e.Also, ", ") + ")"
+		}
+		l = append(l, strings.Join(strings.Fields("emulator "+e.Folder+": "+strings.Join(e.Systems, ", ")+also), " "))
+	}
+	for _, x := range pt.Extras {
+		l = append(l, "extra "+x.Folder)
+	}
+	return strings.Join(l, "\n")
+}
+
+func checkParts(t *testing.T, pt *Parts, frontend, base, emuDir, want string) {
+	t.Helper()
+	if pt == nil {
+		t.Fatal("no parts")
+	}
+	if pt.Frontend != frontend || pt.Base != base || pt.EmuDir != emuDir {
+		t.Errorf("front-end %q in %q, emulators in %q; want %q in %q, %q", pt.Frontend, pt.Base, pt.EmuDir, frontend, base, emuDir)
+	}
+	if got := partsOf(pt); got != strings.TrimSpace(want) {
+		t.Errorf("parts:\n%s\nwant:\n%s", got, strings.TrimSpace(want))
+	}
+}
+
+const big = 20e9 // a big folder's file: 10 GB and up are offered on their own
+
+// LaunchBox: a platform named otherwise than its games folder ("Arcade (MAME)", Games\Arcade)
+// keeps its artwork; the emulators each platform uses come from Data/Emulators.xml (one a
+// platform with its games in the emulator's folder uses, by that name); a big collection
+// beside LaunchBox gets its own tick, a folder named like a system deep in it isn't one.
+func TestPartsLaunchBox(t *testing.T) {
+	ix := testBuild(t, map[string]int64{
+		"LaunchBox/LaunchBox.exe": 0, "LaunchBox/Data/Platforms.xml": 0, "LaunchBox/Data/Emulators.xml": 0,
+		"LaunchBox/Data/Platforms/Arcade (MAME).xml": 0, "LaunchBox/Data/Platforms/Nintendo 64.xml": 0,
+		"LaunchBox/Games/Arcade/rallyx.zip": 0, "LaunchBox/Games/Arcade/digdug.zip": 0, "LaunchBox/Games/Nintendo 64/Turbo Badger (USA).z64": 0,
+		"LaunchBox/Images/Arcade (MAME)/Box - Front/rallyx.png": 0, "LaunchBox/Images/Nintendo 64/Box - Front/Turbo Badger.png": 0,
+		"LaunchBox/Videos/Arcade (MAME)/rallyx.mp4": 0, "LaunchBox/Videos/Nintendo 64/Turbo Badger.mp4": 0,
+		"LaunchBox/Emulators/MAME/mame.exe": 0, "LaunchBox/Emulators/Mupen64Plus/mupen64plus.exe": 0, "LaunchBox/Emulators/Other/other.exe": 0,
+		"TeknoParrot/Games/Speed Gremlin/game.exe": big, "TeknoParrot/Games/Speed Gremlin/script/arcade/talk.bin": 0, "TeknoParrot/GamesNotAdded/Fist Circuit/game.exe": big * 3 / 4, "TeknoParrot/Emulator/tp.exe": 0,
+	})
+	pt, err := ix.SystemParts(testReader(map[string]string{
+		"LaunchBox/Data/Platforms.xml": `<LaunchBox><Platform><Name>Arcade (MAME)</Name><Folder>Games\Arcade</Folder></Platform>
+<Platform><Name>Nintendo 64</Name><Folder></Folder></Platform><PlatformFolder><MediaType>Video</MediaType><FolderPath>Videos\Arcade (MAME)</FolderPath><Platform>Arcade (MAME)</Platform></PlatformFolder></LaunchBox>`,
+		"LaunchBox/Data/Emulators.xml": `<LaunchBox><Emulator><ID>e1</ID><ApplicationPath>Emulators\MAME\mame.exe</ApplicationPath></Emulator>
+<Emulator><ID>e2</ID><ApplicationPath>..\LaunchBox\Emulators\Mupen64Plus\mupen64plus.exe</ApplicationPath></Emulator>
+<Emulator><ID>e3</ID><ApplicationPath>Emulators\Other\other.exe</ApplicationPath></Emulator>
+<EmulatorPlatform><Emulator>e1</Emulator><Platform>Arcade (MAME)</Platform></EmulatorPlatform>
+<EmulatorPlatform><Emulator>e2</Emulator><Platform>Nintendo 64</Platform></EmulatorPlatform>
+<EmulatorPlatform><Emulator>e3</Emulator><Platform>Sega Model 2</Platform></EmulatorPlatform></LaunchBox>`,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkParts(t, pt, LaunchBox, "LaunchBox", "LaunchBox/Emulators", `
+LaunchBox/Games/Arcade: LaunchBox/Games/Arcade, LaunchBox/Images/Arcade (MAME), LaunchBox/Videos/Arcade (MAME), LaunchBox/Data/Platforms/Arcade (MAME).xml
+LaunchBox/Games/Nintendo 64: LaunchBox/Games/Nintendo 64, LaunchBox/Images/Nintendo 64, LaunchBox/Videos/Nintendo 64, LaunchBox/Data/Platforms/Nintendo 64.xml
+emulator LaunchBox/Emulators/MAME: LaunchBox/Games/Arcade
+emulator LaunchBox/Emulators/Mupen64Plus: LaunchBox/Games/Nintendo 64
+emulator LaunchBox/Emulators/Other: (also Sega Model 2)
+extra TeknoParrot/Games
+extra TeknoParrot/GamesNotAdded`)
+	if !pt.UsesKnown {
+		t.Error("the emulators' systems are known")
+	}
+}
+
+// RetroBat: es_systems.cfg says which emulators each system uses ("libretro" is RetroArch);
+// an emulator holding a system's games (rpcs3) goes with that system.
+func TestPartsRetroBat(t *testing.T) {
+	ix := testBuild(t, map[string]int64{
+		"RetroBat/retrobat.exe": 0, "RetroBat/emulationstation/.emulationstation/es_systems.cfg": 0,
+		"RetroBat/roms/psx/Pixel Harbor (USA).chd": 0, "RetroBat/roms/psx/images/Pixel Harbor.png": 0, "RetroBat/roms/psx/gamelist.xml": 0,
+		"RetroBat/roms/ps3/Cloud Pilot.ps3/PS3_GAME/EBOOT.BIN": 0, "RetroBat/roms/gamecube/Echo Lagoon.rvz": 0,
+		"RetroBat/saves/psx/Pixel Harbor.srm": 0, "RetroBat/saves/gamecube/card.raw": 0,
+		"RetroBat/emulators/retroarch/retroarch.exe": 0, "RetroBat/emulators/rpcs3/dev_hdd0/game/BLUS0/EBOOT.BIN": big,
+		"RetroBat/emulators/dolphin-emu/Dolphin.exe": 0, "RetroBat/emulators/unused/unused.exe": 0,
+		"RetroBat/bios/scph.bin": 0,
+	})
+	pt, err := ix.SystemParts(testReader(map[string]string{
+		"RetroBat/emulationstation/.emulationstation/es_systems.cfg": `<?xml version="1.0"?><systemList>
+<system><name>psx</name><path>~\..\roms\psx</path><emulators><emulator name="libretro"><cores><core>swanstation</core></cores></emulator><emulator name="duckstation"/></emulators></system>
+<system><name>ps3</name><path>~\..\roms\ps3</path><emulators><emulator name="rpcs3"/></emulators></system>
+<system><name>gamecube</name><path>~\..\roms\gamecube</path><emulators><emulator name="dolphin"/><emulator name="libretro"/></emulators></system>
+</systemList>`,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkParts(t, pt, RetroBat, "RetroBat", "RetroBat/emulators", `
+RetroBat/roms/gamecube: RetroBat/roms/gamecube, RetroBat/saves/gamecube
+RetroBat/roms/ps3: RetroBat/roms/ps3
+RetroBat/roms/psx: RetroBat/roms/psx, RetroBat/saves/psx
+emulator RetroBat/emulators/dolphin-emu: RetroBat/roms/gamecube
+emulator RetroBat/emulators/retroarch: RetroBat/roms/gamecube, RetroBat/roms/psx
+emulator RetroBat/emulators/rpcs3: RetroBat/roms/ps3
+emulator RetroBat/emulators/unused: `)
+}
+
+// HyperSpin: a folder per system with its games in Roms, named as in Databases (a folder of
+// adventure games whose names look like systems isn't the games folder); its databases,
+// media and RocketLauncher's settings and media go with it; RocketLauncher says which
+// emulators each uses.
+func TestPartsHyperSpin(t *testing.T) {
+	files := map[string]int64{
+		"Arcade/HyperSpin.exe": 0, "Arcade/Databases/Main Menu/Main Menu.xml": 0,
+		"Arcade/Databases/Nintendo 64/Nintendo 64.xml": 0, "Arcade/Databases/Sony Playstation 2/Sony Playstation 2.xml": 0,
+		"Arcade/Databases/ScummVM/ScummVM.xml":           0,
+		"Arcade/Nintendo 64/Roms/Turbo Badger (USA).z64": 0, "Arcade/Nintendo 64/Roms/Gravity Orchard (USA).z64": 0,
+		"Arcade/Sony Playstation 2/Roms/Cloud Pilot (USA).iso": 0, "Arcade/Sony Playstation 2/Roms/Echo Lagoon (USA).iso": 0,
+		"Arcade/Media/Nintendo 64/Images/Wheel/Turbo Badger (USA).png": 0, "Arcade/Media/Sony Playstation 2/Video/Cloud Pilot (USA).mp4": 0,
+		"Arcade/Media/Main Menu/Images/Wheel/Nintendo 64.png": 0,
+		"Arcade/RocketLauncher/RocketLauncher.exe":            0, "Arcade/RocketLauncher/Settings/Global Emulators.ini": 0,
+		"Arcade/RocketLauncher/Settings/Nintendo 64/Emulators.ini": 0, "Arcade/RocketLauncher/Settings/Sony Playstation 2/Emulators.ini": 0,
+		"Arcade/RocketLauncher/Media/Bezels/Nintendo 64/bezel.png": 0, "Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2/bezel.png": 0,
+		"Arcade/Emulators/RetroArch/retroarch.exe": 0, "Arcade/Emulators/PCSX2/pcsx2.exe": 0, "Arcade/Emulators/ScummVM/scummvm.exe": 0,
+	}
+	for i := 0; i < 6; i++ { // adventure games, each in a folder named like "(CD DOS)"
+		files[fmt.Sprintf("Arcade/ScummVM/roms/Quest %d (CD DOS)/data%d.%03d", i, i, i)] = 0
+	}
+	ix := testBuild(t, files)
+	sys, err := ix.Inside()
+	if err != nil || len(sys) != 3 {
+		t.Fatalf("systems: %+v %v", sys, err)
+	}
+	pt, err := ix.SystemParts(testReader(map[string]string{
+		"Arcade/RocketLauncher/Settings/Global Emulators.ini":             "\xef\xbb\xbf[PCSX2]\r\nEmu_Path=..\\Emulators\\PCSX2\\pcsx2.exe\r\n[RetroArch]\nEmu_Path=..\\Emulators\\RetroArch\\retroarch.exe\n",
+		"Arcade/RocketLauncher/Settings/Nintendo 64/Emulators.ini":        "[ROMS]\nDefault_Emulator=RetroArch\nRom_Path=..\\Nintendo 64\\Roms\n",
+		"Arcade/RocketLauncher/Settings/Sony Playstation 2/Emulators.ini": "[ROMS]\nDefault_Emulator=PCSX2\n; a comment\n",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkParts(t, pt, HyperSpin, "Arcade", "Arcade/Emulators", `
+Arcade/Nintendo 64/Roms: Arcade/Databases/Nintendo 64, Arcade/Media/Nintendo 64, Arcade/Nintendo 64, Arcade/RocketLauncher/Media/Bezels/Nintendo 64, Arcade/RocketLauncher/Settings/Nintendo 64
+Arcade/ScummVM/roms: Arcade/Databases/ScummVM, Arcade/ScummVM
+Arcade/Sony Playstation 2/Roms: Arcade/Databases/Sony Playstation 2, Arcade/Media/Sony Playstation 2, Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2, Arcade/RocketLauncher/Settings/Sony Playstation 2, Arcade/Sony Playstation 2
+emulator Arcade/Emulators/PCSX2: Arcade/Sony Playstation 2/Roms
+emulator Arcade/Emulators/RetroArch: Arcade/Nintendo 64/Roms
+emulator Arcade/Emulators/ScummVM: `)
+}
+
+// Batocera: roms and saves per system, the emulators part of Batocera itself.
+func TestPartsBatocera(t *testing.T) {
+	ix := testBuild(t, map[string]int64{
+		"userdata/system/batocera.conf": 0, "userdata/bios/scph.bin": 0, "userdata/themes/clean/theme.xml": 0,
+		"userdata/roms/n64/Turbo Badger (USA).z64": 0, "userdata/roms/n64/gamelist.xml": 0, "userdata/roms/n64/images/Turbo Badger.png": 0,
+		"userdata/roms/psx/Pixel Harbor (USA).chd": 0, "userdata/saves/psx/Pixel Harbor.srm": 0, "userdata/saves/n64/Turbo Badger.eep": 0,
+		"userdata/decorations/frame/systems/n64.png": 0, "userdata/decorations/frame/systems/psx.png": 0,
+	})
+	pt, err := ix.SystemParts(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkParts(t, pt, Batocera, "userdata", "", `
+userdata/roms/n64: userdata/roms/n64, userdata/saves/n64, userdata/decorations/frame/systems/n64.png
+userdata/roms/psx: userdata/roms/psx, userdata/saves/psx, userdata/decorations/frame/systems/psx.png`)
+}

@@ -11,7 +11,8 @@ import (
 )
 
 // A LaunchBox build cut up by system: each platform's games, artwork, videos, manuals and
-// game list go with it; the emulators go one by one; LaunchBox itself goes with any pick.
+// game list go with it; the emulators go one by one, and a big collection beside it on its
+// own; LaunchBox itself goes with any pick. (Other front-ends: share/parts_test.go.)
 func TestPickSystems(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "f0-1.usnindex")
 	b, err := share.NewBuilder(p)
@@ -30,10 +31,17 @@ func TestPickSystems(t *testing.T) {
 		"LaunchBox/Videos/Nintendo 64/Turbo Badger.mp4", "LaunchBox/Videos/Sega Genesis/Echo Lagoon.mp4",
 		"LaunchBox/Manuals/Sony Playstation/Pixel Harbor.pdf",
 		"LaunchBox/Emulators/RetroArch/retroarch.exe", "LaunchBox/Emulators/DuckStation/duckstation.exe", "LaunchBox/Emulators/MAME/mame.exe",
+		"Collection/Games/Speed Gremlin/game.exe", // a big collection beside LaunchBox: a tick of its own
+	}
+	sizeOf := func(i int) int64 {
+		if strings.HasPrefix(files[i], "Collection/") {
+			return 30e9
+		}
+		return int64(10 * (i + 1))
 	}
 	d := &share.Doc{SegSize: 100}
 	for i, f := range files {
-		d.Files = append(d.Files, share.FileRec{FileID: string(rune('a' + i)), Path: f, Size: int64(10 * (i + 1)), Segments: []int64{int64(i)}})
+		d.Files = append(d.Files, share.FileRec{FileID: string(rune('a' + i)), Path: f, Size: sizeOf(i), Segments: []int64{int64(i)}})
 	}
 	if err := b.ApplyDoc(d, 0); err != nil {
 		t.Fatal(err)
@@ -49,12 +57,15 @@ func TestPickSystems(t *testing.T) {
 	if err := ix.EnsureTree(nil); err != nil {
 		t.Fatal(err)
 	}
-	pt, err := ix.SystemParts()
+	pt, err := ix.SystemParts(nil)
 	if err != nil || pt == nil {
 		t.Fatalf("no parts: %v", err)
 	}
-	if pt.EmuDir != "LaunchBox/Emulators" || len(pt.Emulators) != 3 || pt.Base != "LaunchBox" {
-		t.Fatalf("emulators: %q %v, base %q", pt.EmuDir, pt.Emulators, pt.Base)
+	if pt.EmuDir != "LaunchBox/Emulators" || len(pt.Emulators) != 3 || pt.Base != "LaunchBox" || pt.Frontend != share.LaunchBox {
+		t.Fatalf("emulators: %q %v, base %q, front-end %q", pt.EmuDir, pt.Emulators, pt.Base, pt.Frontend)
+	}
+	if len(pt.Extras) != 1 || pt.Extras[0].Folder != "Collection" {
+		t.Fatalf("extras: %+v", pt.Extras)
 	}
 	var total int64
 	for _, sp := range pt.Systems {
@@ -63,12 +74,13 @@ func TestPickSystems(t *testing.T) {
 	for _, e := range pt.Emulators {
 		total += e.Size
 	}
+	total += pt.Extras[0].Size
 	if total >= pt.Size {
 		t.Errorf("the systems and emulators are all of it (%d of %d): LaunchBox itself is missing", total, pt.Size)
 	}
 
-	// Nintendo 64 and Sega Genesis, with RetroArch
-	sel, err := pickSystems(ix, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis"}, []string{"LaunchBox/Emulators/RetroArch"})
+	// Nintendo 64 and Sega Genesis, with RetroArch, without the collection
+	sel, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis"}, []string{"LaunchBox/Emulators/RetroArch"}, []string{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,13 +90,13 @@ func TestPickSystems(t *testing.T) {
 	for i, f := range files {
 		if j.Wants(f) {
 			got = append(got, f)
-			size += int64(10 * (i + 1))
+			size += sizeOf(i)
 		} else {
 			left = append(left, f)
 		}
 	}
 	sort.Strings(left)
-	want := []string{"LaunchBox/Data/Platforms/Sony Playstation.xml", "LaunchBox/Emulators/DuckStation/duckstation.exe", "LaunchBox/Emulators/MAME/mame.exe",
+	want := []string{"Collection/Games/Speed Gremlin/game.exe", "LaunchBox/Data/Platforms/Sony Playstation.xml", "LaunchBox/Emulators/DuckStation/duckstation.exe", "LaunchBox/Emulators/MAME/mame.exe",
 		"LaunchBox/Games/Sony Playstation/Pixel Harbor (USA).chd", "LaunchBox/Images/Platforms/Sony Playstation/Clear Logo/Sony Playstation.png",
 		"LaunchBox/Images/Sony Playstation/Box - Front/Pixel Harbor.png", "LaunchBox/Manuals/Sony Playstation/Pixel Harbor.pdf"}
 	if strings.Join(left, "\n") != strings.Join(want, "\n") {
@@ -101,25 +113,16 @@ func TestPickSystems(t *testing.T) {
 		t.Errorf("systems taken whole: %v", sysIn)
 	}
 
+	// the collection comes along unless it's left out (picks kept from before it was offered)
+	if with, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64"}, nil, nil, true); err != nil || !(&app.Job{FileSel: with.sel}).Wants("Collection/Games/Speed Gremlin/game.exe") {
+		t.Errorf("the collection isn't in a pick that doesn't say: %v", err)
+	}
+
 	// everything picked: the whole share
-	all, err := pickSystems(ix, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis", "LaunchBox/Games/Sony Playstation"},
-		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"})
+	all, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis", "LaunchBox/Games/Sony Playstation"},
+		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"}, []string{"Collection"}, false)
 	if err != nil || all.sel != nil || all.count != int64(len(files)) {
 		t.Errorf("all of it: %v, %d files, %v", all.sel, all.count, err)
 	}
 
-	// which emulators each platform uses, from LaunchBox's Emulators.xml
-	uses, known := emulatorUsesIn(pt, []byte(`<?xml version="1.0"?><LaunchBox>
-<Emulator><ID>e1</ID><ApplicationPath>Emulators\RetroArch\retroarch.exe</ApplicationPath><Title>Retroarch</Title></Emulator>
-<Emulator><ID>e2</ID><ApplicationPath>..\LaunchBox\Emulators\DuckStation\duckstation.exe</ApplicationPath></Emulator>
-<Emulator><ID>e3</ID><ApplicationPath>Emulators\MAME\mame.exe</ApplicationPath></Emulator>
-<EmulatorPlatform><Emulator>e1</Emulator><Platform>Nintendo 64</Platform></EmulatorPlatform>
-<EmulatorPlatform><Emulator>e1</Emulator><Platform>Sega Genesis</Platform></EmulatorPlatform>
-<EmulatorPlatform><Emulator>e1</Emulator><Platform>Arcade</Platform></EmulatorPlatform>
-<EmulatorPlatform><Emulator>e2</Emulator><Platform>Sony PlayStation</Platform></EmulatorPlatform>
-</LaunchBox>`))
-	if !known || strings.Join(uses["LaunchBox/Emulators/RetroArch"], "|") != "LaunchBox/Games/Nintendo 64|LaunchBox/Games/Sega Genesis" ||
-		strings.Join(uses["LaunchBox/Emulators/DuckStation"], "|") != "LaunchBox/Games/Sony Playstation" || len(uses["LaunchBox/Emulators/MAME"]) != 0 {
-		t.Errorf("emulator uses: %v (known %v)", uses, known)
-	}
 }

@@ -336,10 +336,102 @@ func (ix *Index) GameFilesIn(folder string, names []string) (map[string][]GameFi
 	return out, rows.Err()
 }
 
+// subdir: a folder of the tree.
+type subdir struct {
+	did        int64
+	name, path string
+	files      int64 // in it and below
+}
+
+// subdirs: the folders in folder did.
+func (ix *Index) subdirs(did int64) ([]subdir, error) {
+	r, err := ix.db.Query("SELECT did, name, path, count FROM dirs WHERE parent = ?", did)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	var out []subdir
+	for r.Next() {
+		var d subdir
+		var n, p sql.NullString
+		var c sql.NullInt64
+		if err := r.Scan(&d.did, &n, &p, &c); err != nil {
+			return nil, err
+		}
+		d.name, d.path, d.files = n.String, p.String, c.Int64
+		out = append(out, d)
+	}
+	return out, r.Err()
+}
+
+// hyperSpinSystems: a HyperSpin build's systems, as Games has them (the system's folder name,
+// and where its games are), and how many files those hold. HyperSpin keeps a folder per system
+// ("Arcade/Sony Playstation 2", the games loose or in its Roms folder) beside its Databases
+// folder, which has a folder for each of its systems: the front-end's own list of them, so a
+// folder there named like nothing in it (Emulators, Media, RocketLauncher) isn't one.
+func (ix *Index) hyperSpinSystems() ([]subdir, int64, error) {
+	rows, err := ix.db.Query("SELECT did, parent FROM dirs WHERE lower(name) = 'databases' AND did != 0")
+	if err != nil {
+		return nil, 0, err
+	}
+	type cand struct{ db, parent int64 }
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		var parent sql.NullInt64
+		_ = rows.Scan(&c.db, &parent)
+		c.parent = parent.Int64
+		cands = append(cands, c)
+	}
+	rows.Close()
+	var best []subdir
+	most := int64(-1)
+	for _, c := range cands {
+		listed, err := ix.subdirs(c.db)
+		if err != nil {
+			return nil, 0, err
+		}
+		has := map[string]bool{}
+		for _, l := range listed {
+			if n := strings.ToLower(l.name); n != "main menu" {
+				has[n] = true
+			}
+		}
+		kids, err := ix.subdirs(c.parent)
+		if err != nil {
+			return nil, 0, err
+		}
+		var out []subdir
+		var files int64
+		for _, k := range kids {
+			if !has[strings.ToLower(k.name)] {
+				continue
+			}
+			subs, err := ix.subdirs(k.did)
+			if err != nil {
+				return nil, 0, err
+			}
+			for _, s := range subs {
+				if n := strings.ToLower(s.name); n == "roms" || n == "games" {
+					k.did, k.path, k.files = s.did, s.path, s.files // the name stays the system's
+					break
+				}
+			}
+			out = append(out, k)
+			files += k.files
+		}
+		if len(out) >= 2 && files > most {
+			best, most = out, files
+		}
+	}
+	return best, most, nil
+}
+
 // Inside: the build's systems, most games first; nil when it has no games folder. Builds
 // have other folders of those names (an emulator's, full of title ids or saves; bezel or
 // template sets laid out per system): of those whose subfolders are mostly named like
-// systems, the build's is the one holding the most files.
+// systems, the build's is the one holding the most files. A HyperSpin build's systems are
+// the folders its Databases folder names (hyperSpinSystems).
 func (ix *Index) Inside() ([]System, error) {
 	sys, _, err := ix.Games()
 	return sys, err
@@ -359,46 +451,33 @@ func (ix *Index) Games() ([]System, []Game, error) {
 		cands = append(cands, c)
 	}
 	rows.Close()
-	root, most := int64(-1), int64(-1)
+	var systems []subdir // name: the system's folder; did and path: its games
+	most := int64(-1)
 	for _, c := range cands {
-		r, err := ix.db.Query("SELECT name FROM dirs WHERE parent = ?", c.did)
+		kids, err := ix.subdirs(c.did)
 		if err != nil {
 			return nil, nil, err
 		}
-		score, subs := 0, 0
-		for r.Next() {
-			var n string
-			_ = r.Scan(&n)
-			subs++
-			if looksLikeSystem(n) {
+		score := 0
+		for _, k := range kids {
+			if looksLikeSystem(k.name) {
 				score++
 			}
 		}
-		r.Close()
 		// mostly systems (a folder of games whose titles happen to name a console is not); a
 		// roms folder holding just one folder, named like a system, is a one-system build's
-		if (score >= 2 && score*10 >= subs*3 || score == 1 && subs == 1) && c.files > most {
-			root, most = c.did, c.files
+		if (score >= 2 && score*10 >= len(kids)*3 || score == 1 && len(kids) == 1) && c.files > most {
+			systems, most = kids, c.files
 		}
 	}
-	if root < 0 {
+	if hs, files, err := ix.hyperSpinSystems(); err != nil {
+		return nil, nil, err
+	} else if len(hs) >= 2 && files > most {
+		systems = hs
+	}
+	if systems == nil {
 		return nil, nil, nil
 	}
-	type dir struct {
-		did        int64
-		name, path string
-	}
-	var systems []dir
-	rows, err = ix.db.Query("SELECT did, name, path FROM dirs WHERE parent = ?", root)
-	if err != nil {
-		return nil, nil, err
-	}
-	for rows.Next() {
-		var d dir
-		_ = rows.Scan(&d.did, &d.name, &d.path)
-		systems = append(systems, d)
-	}
-	rows.Close()
 	entries := func(q string, did int64) ([]entry, error) {
 		r, err := ix.db.Query(q, did)
 		if err != nil {
