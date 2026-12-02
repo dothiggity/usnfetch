@@ -1381,57 +1381,120 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			whole = append(whole, f)
 		}
 	}
-	for i, f := range segmented {
-		j.mu.Lock()
-		j.filePos = [2]int{i + 1, len(chosen)}
-		j.mu.Unlock()
+	// the job's state is saved now and then, not after every file: each finished file is in
+	// job_done already (a job of 150,000 small files rewrote its 3 MB state for every one)
+	var saveMu sync.Mutex
+	lastSave := time.Now()
+	saveSoon := func() {
+		saveMu.Lock()
+		due := time.Since(lastSave) > 5*time.Second
+		if due {
+			lastSave = time.Now()
+		}
+		saveMu.Unlock()
+		if due {
+			m.SaveState()
+		}
+	}
+	// files with the same content (SHA-256 and size: a sample set in four emulators' folders)
+	// download once; the others are copied from it
+	content := func(f share.FileEntry) string {
+		if f.SHA256 == "" || f.Size == 0 {
+			return ""
+		}
+		return fmt.Sprintf("%s %d", strings.ToLower(f.SHA256), f.Size)
+	}
+	copies := map[string][]share.FileEntry{} // a file downloaded -> the files with its content
+	first := map[string]string{}             // content -> the file downloaded for it
+	finished := map[string]share.FileEntry{} // content -> a file with it already done
+	var fetch []share.FileEntry
+	for _, f := range segmented {
+		c := content(f)
 		if m.Store.IsDone(j.ID, f.Path) {
 			j.addBytes(f.Size)
+			if c != "" {
+				finished[c] = f
+			}
 			continue
 		}
-		if j.cancel.Load() {
-			break
+		if p, ok := first[c]; ok && c != "" {
+			copies[p] = append(copies[p], f)
+			continue
 		}
-		out := outPath(f)
-		_ = os.MkdirAll(filepath.Dir(out), 0o755)
-		rel, _ := filepath.Rel(j.OutDir, out)
-		j.mu.Lock()
-		j.current = rel
-		j.mu.Unlock()
+		if c != "" {
+			first[c] = f.Path
+		}
+		fetch = append(fetch, f)
+	}
+	// copyTo: a finished file's copies; the ones that couldn't be copied
+	copyTo := func(src share.FileEntry, dsts []share.FileEntry) (failed []share.FileEntry) {
+		for _, d := range dsts {
+			if err := copyFile(outPath(src), outPath(d)); err != nil {
+				jlog(fmt.Sprintf("copying %s to %s: %v (downloading it instead)", src.Path, d.Path, err))
+				failed = append(failed, d)
+				continue
+			}
+			markDone(d.Path)
+			j.addBytes(d.Size)
+		}
+		return failed
+	}
+	var again []share.FileEntry // copies that couldn't be made: downloaded after the rest
+	if len(finished) > 0 {      // content already downloaded in an earlier run
+		left := fetch[:0]
+		for _, f := range fetch {
+			if src, ok := finished[content(f)]; ok {
+				again = append(again, copyTo(src, append([]share.FileEntry{f}, copies[f.Path]...))...)
+				continue
+			}
+			left = append(left, f)
+		}
+		fetch = left
+	}
+	conns := accts.Connections()
+	run := newSideBySide(conns)
+	m.setTask(j, run)
+	if j.cancel.Load() {
+		run.Stop()
+	}
+	var mu sync.Mutex // bads, results, segN, gaveUp, again
+	var wg sync.WaitGroup
+	one := func(f share.FileEntry, out, rel string, w int) {
+		fail := func(why string) {
+			mu.Lock()
+			bads = append(bads, bad{rel, why})
+			mu.Unlock()
+		}
 		plan, err := ix.Plan(f)
 		if err != nil {
-			bads = append(bads, bad{rel, err.Error()})
-			continue
+			fail(err.Error())
+			return
 		}
 		eng, err := engine.NewEngine(plan, out, pool, jlog)
 		if err != nil {
-			bads = append(bads, bad{rel, err.Error()})
-			continue
+			fail(err.Error())
+			return
 		}
-		eng.MissingRetries, eng.Verify = s.MissingRetries, s.Verify
-		m.setTask(j, eng)
-		if j.cancel.Load() {
-			eng.Stop()
-		}
+		eng.MissingRetries, eng.Verify, eng.MaxConns, eng.Tap = s.MissingRetries, s.Verify, w, run.stats
+		run.add(eng)
 		res := eng.Run()
-		m.setTask(j, nil)
-		segN++
+		run.remove(eng)
 		r := map[string]any{"done": res.Done, "segments": res.Segments, "missing": res.Missing, "avg_MiBps": res.AvgMiBps}
 		if res.SHA256OK != nil {
 			r["sha256_ok"] = *res.SHA256OK
 		}
 		ok := res.Complete && (res.SHA256OK == nil || *res.SHA256OK)
+		mu.Lock()
+		segN++
 		if !ok && len(results) < 200 {
 			results[f.Path] = r
 		}
-		if ok {
-			markDone(f.Path)
-			j.addBytes(f.Size)
-			m.SaveState()
-		} else if res.Fatal != "" { // the engine stopped itself: not a Stop
-			bads = append(bads, bad{rel, res.Fatal})
+		switch {
+		case ok:
+		case res.Fatal != "": // the engine stopped itself (a full disk, the provider turning it away): the rest would fail the same way
+			bads = append([]bad{{rel, res.Fatal}}, bads...)
 			gaveUp = true
-		} else if !eng.Stopped() {
+		case !eng.Stopped():
 			why := "incomplete"
 			switch {
 			case len(res.Missing) > 0:
@@ -1442,11 +1505,56 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 				why = "sha256 mismatch"
 			}
 			bads = append(bads, bad{rel, why})
+			again = append(again, copies[f.Path]...) // the same content may download whole from their own articles
 		}
-		if eng.Stopped() {
-			break
+		mu.Unlock()
+		if res.Fatal != "" {
+			run.Stop()
+		}
+		if ok {
+			markDone(f.Path)
+			j.addBytes(f.Size)
+			if failed := copyTo(f, copies[f.Path]); len(failed) > 0 {
+				mu.Lock()
+				again = append(again, failed...)
+				mu.Unlock()
+			}
+			saveSoon()
 		}
 	}
+	started := len(segmented) - len(fetch) // done before, or copies: "file X of Y" counts them
+	runAll := func(list []share.FileEntry) {
+		for _, f := range list {
+			if j.cancel.Load() || run.isStopped() {
+				break
+			}
+			w := int(min(int64(conns), max(1, f.SegCount))) // a big file takes every connection, so it waits for the others
+			if !run.take(w) {
+				break
+			}
+			out := outPath(f)
+			_ = os.MkdirAll(filepath.Dir(out), 0o755)
+			rel, _ := filepath.Rel(j.OutDir, out)
+			started++
+			j.mu.Lock()
+			j.filePos = [2]int{min(started, len(chosen)), len(chosen)} // (a copy downloaded after all counts twice)
+			j.current = rel
+			j.mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer run.give(w)
+				one(f, out, rel, w)
+			}()
+		}
+		wg.Wait()
+	}
+	runAll(fetch)
+	if len(again) > 0 && !run.isStopped() && !j.cancel.Load() {
+		runAll(again)
+	}
+	m.setTask(j, nil)
+	m.SaveState()
 	var packedRes *engine.PackResult
 	if !j.cancel.Load() && !gaveUp {
 		var todo []share.FileEntry
@@ -1477,13 +1585,9 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 				return "failed", err.Error()
 			}
 			pf.MissingRetries = s.MissingRetries
-			last := time.Now()
-			pf.OnFile = func(fe share.FileEntry, out string) {
+			pf.OnFile = func(fe share.FileEntry, out string) { // from every connection's goroutine
 				markDone(fe.Path)
-				if time.Since(last) > 5*time.Second {
-					last = time.Now()
-					m.SaveState()
-				}
+				saveSoon()
 			}
 			m.setTask(j, pf)
 			if j.cancel.Load() {

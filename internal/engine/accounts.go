@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"usnfetch/internal/nntp"
@@ -112,6 +113,7 @@ type Pool struct {
 	reaping  bool          // the idle-connection reaper is running
 	closed   chan struct{} // closed by Close: stops the reaper
 	idleMax  time.Duration // IdleMax when the pool was made (a test may shorten its own)
+	turn     atomic.Int64  // where the next file's workers start in Slots (files side by side spread over the accounts)
 }
 
 type idleConn struct {
@@ -135,22 +137,28 @@ func (p *Pool) Get(a *nntp.Account) (*nntp.Conn, error) {
 	if a == nil {
 		a = p.Accounts.Primary[0]
 	}
+	// the one idle longest that hasn't sat too long: the connections take turns (the one put
+	// back last is often the slowest of a file's, and would otherwise take every small file)
 	p.mu.Lock()
-	if l := p.idle[a]; len(l) > 0 {
-		ic := l[len(l)-1] // the most recently used
-		if time.Since(ic.since) <= p.idleMax {
-			p.idle[a] = l[:len(l)-1]
-			p.mu.Unlock()
-			return ic.c, nil
-		}
-		p.idle[a] = nil // this one and every older one have sat too long
-		p.mu.Unlock()
-		for _, x := range l {
-			x.c.Close()
-		}
-		return p.dial(a)
+	l := p.idle[a]
+	k := 0
+	for k < len(l) && time.Since(l[k].since) > p.idleMax {
+		k++
+	}
+	stale := append([]idleConn{}, l[:k]...)
+	var c *nntp.Conn
+	if k < len(l) {
+		c, p.idle[a] = l[k].c, l[k+1:]
+	} else {
+		p.idle[a] = nil
 	}
 	p.mu.Unlock()
+	for _, x := range stale {
+		x.c.Close()
+	}
+	if c != nil {
+		return c, nil
+	}
 	return p.dial(a)
 }
 

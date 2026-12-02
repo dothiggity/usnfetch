@@ -141,6 +141,7 @@ type Stats struct {
 	Start   time.Time
 	mu      sync.Mutex
 	window  []sample
+	tap     *Stats // what several files bring in, added up (Engine.Tap)
 }
 
 type sample struct {
@@ -155,6 +156,9 @@ func NewStats(total, already int64) *Stats {
 }
 
 func (s *Stats) Add(n int64) {
+	if s.tap != nil {
+		s.tap.Add(n)
+	}
 	s.bytes.Add(n)
 	s.moved.Add(n)
 	now := time.Now()
@@ -167,6 +171,29 @@ func (s *Stats) Add(n int64) {
 }
 
 func (s *Stats) Bytes() int64 { return s.bytes.Load() }
+
+// addError, addMissing, addRetry: one more connection error, segment missing everywhere, or
+// segment found at a backup provider; in the tap's counts too.
+func (s *Stats) addError() {
+	s.Errors.Add(1)
+	if s.tap != nil {
+		s.tap.Errors.Add(1)
+	}
+}
+
+func (s *Stats) addMissing() {
+	s.Missing.Add(1)
+	if s.tap != nil {
+		s.tap.Missing.Add(1)
+	}
+}
+
+func (s *Stats) addRetry() {
+	s.Retries.Add(1)
+	if s.tap != nil {
+		s.tap.Retries.Add(1)
+	}
+}
 
 // Moved: the bytes this task fetched itself (Bytes less what was done before it started).
 func (s *Stats) Moved() int64 { return s.moved.Load() }
@@ -263,6 +290,8 @@ type Engine struct {
 	RetryWait      time.Duration
 	Verify         bool
 	ProgressEvery  time.Duration
+	MaxConns       int    // at most this many connections at once (0: as many as the accounts allow)
+	Tap            *Stats // several files at once: what this one brings in counts there too
 	bitmap         *Bitmap
 	aead           cipher.AEAD
 	stop           chan struct{}
@@ -375,7 +404,7 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 				continue
 			} else if err != nil {
 				conn = nil
-				st.Errors.Add(1)
+				st.addError()
 				e.queue.put(i)
 				if e.turned.refused(err) {
 					e.giveUp("the provider keeps turning the connection away: " + err.Error())
@@ -407,7 +436,7 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 				continue
 			}
 		} else if err != nil && !IsArticleErr(err) { // connection trouble: drop it, put the segment back, back off
-			st.Errors.Add(1)
+			st.addError()
 			e.queue.put(i)
 			conn.Close()
 			conn = nil
@@ -427,14 +456,14 @@ func (e *Engine) worker(id int, f *os.File, acct *nntp.Account, st *Stats, wg *s
 				e.mu.Lock()
 				if errors.Is(err, nntp.ErrMissing) {
 					e.missing = append(e.missing, i)
-					st.Missing.Add(1)
+					st.addMissing()
 				} else {
 					e.failed[i] = err.Error()
 				}
 				e.mu.Unlock()
 				continue
 			}
-			st.Retries.Add(1)
+			st.addRetry()
 		}
 		if _, err := f.WriteAt(data, seg.Offset); err != nil {
 			e.mu.Lock()
@@ -472,11 +501,14 @@ func (e *Engine) sleep(d time.Duration) {
 }
 
 func (e *Engine) runWorkers(f *os.File, n int, st *Stats) {
-	slots := e.Pool.Accounts.Slots(n)
+	// every connection's account, in turn; this file's workers take the next n of them (a
+	// file of one segment doesn't always go to the first account)
+	slots := e.Pool.Accounts.Slots(e.Pool.Accounts.Connections())
+	off := int(e.Pool.turn.Add(int64(n))-int64(n)) % len(slots)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
-		go e.worker(i, f, slots[i%len(slots)], st, &wg)
+		go e.worker(i, f, slots[(off+i)%len(slots)], st, &wg)
 	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -536,12 +568,20 @@ func (e *Engine) Run() Result {
 		e.logf("resume: %d segments already on disk (%.2f GiB)", done0, float64(doneBytes)/(1<<30))
 	}
 	st := NewStats(total, doneBytes)
+	if e.Tap != nil { // its bytes are in the tap's for as long as it runs
+		st.tap = e.Tap
+		e.Tap.bytes.Add(doneBytes)
+		defer func() { e.Tap.bytes.Add(-st.Bytes()) }()
+	}
 	e.stats.Store(st)
 	e.queue = &workQueue{bm: e.bitmap}
 	left := n - done0
 	nconn := 0
 	if left > 0 {
 		nconn = int(max(1, min(int64(e.Pool.Accounts.Connections()), left)))
+		if e.MaxConns > 0 {
+			nconn = min(nconn, e.MaxConns)
+		}
 	}
 	e.phase.Store("downloading")
 	e.logf("started %d connection(s) (%s); %d segments to fetch", nconn, e.Pool.Accounts.Describe(), left)
