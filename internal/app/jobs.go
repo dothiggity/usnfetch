@@ -59,6 +59,9 @@ type Job struct {
 	Finished        *float64       `json:"finished"`
 	OutDir          string         `json:"out_dir"`
 	Size            int64          `json:"size"`
+	Already         int64          `json:"already,omitempty"`       // of Size, what was in its folder before it began (skipped): it shows only the rest
+	AlreadyFiles    int            `json:"already_files,omitempty"` // and how many files
+	AlreadyKnown    bool           `json:"already_known,omitempty"` // counted by the job itself (before, the review's count)
 	Files           []FileInfo     `json:"files"`
 	FileCount       int            `json:"file_count"`
 	Result          map[string]any `json:"result"`
@@ -346,6 +349,18 @@ func (j *Job) View(full bool) JobView {
 	} else {
 		j.seen = j.seen[:0]
 	}
+	// a pick with one more system shows what it adds, not the whole pick again: the files that
+	// were in its folder already are left out of its size, its progress and its file count
+	if j.Already > 0 && v.Size > 0 {
+		v.Size, v.Bytes = max(0, v.Size-j.Already), max(0, v.Bytes-j.Already)
+		if v.ETA != nil && v.Rate > 0 {
+			eta := float64(v.Size-v.Bytes) / v.Rate
+			v.ETA = &eta
+		}
+		if v.FilePos[1] > 0 {
+			v.FilePos = [2]int{max(0, v.FilePos[0]-j.AlreadyFiles), max(1, v.FilePos[1]-j.AlreadyFiles)}
+		}
+	}
 	if j.meter != nil {
 		if done, total, bps := j.meter.Progress(); total > 0 {
 			v.Index, v.Rate = &IndexProgress{done, total, bps, j.meter.Saving()}, float64(bps)
@@ -575,6 +590,8 @@ type AddOptions struct {
 	Existing                  string            // "" (skip what's there), ExistingVerify, ExistingRedownload
 	Picked                    string            // what of the share this is, for telling jobs apart (see Job.Picked)
 	Size                      int64             // the planned size, shown while it waits (0 = not known yet)
+	Already                   int64             // of it, what the review found already there (shown less, while it waits)
+	AlreadyFiles              int               // and how many files
 	Library                   string            // into this library (see Job.Library), with Dest
 	Dest                      map[string]string // share path -> where it goes in the library
 	Meta                      []LibMeta         // the games' entries for the device's game lists
@@ -624,6 +641,9 @@ func (m *Manager) AddJob(link string, o AddOptions) (*Job, error) {
 	}
 	j.Password, j.ArchivePassword, j.PlanOnly, j.ExtractMode, j.Existing = o.Password, o.ArchivePassword, o.PlanOnly, o.ExtractMode, o.Existing
 	j.Picked, j.Size = o.Picked, max(0, o.Size)
+	if o.Existing != ExistingRedownload {
+		j.Already, j.AlreadyFiles = min(max(0, o.Already), j.Size), max(0, o.AlreadyFiles)
+	}
 	if o.FileSel != nil {
 		j.FileSel = append([]string{}, o.FileSel...)
 	}
@@ -1383,6 +1403,12 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		if err != nil {
 			return "stopped", "stopped while checking files already on disk"
 		}
+		j.mu.Lock()
+		if !j.AlreadyKnown { // the first run: what it found replaces the review's count
+			j.Already, j.AlreadyFiles, j.AlreadyKnown = 0, 0, true
+		}
+		j.Already, j.AlreadyFiles = j.Already+bytes, j.AlreadyFiles+n // (a run after a stop finds only what turned up since)
+		j.mu.Unlock()
 		if n > 0 {
 			kept := ""
 			if changed > 0 {

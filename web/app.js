@@ -1393,7 +1393,7 @@ async function reviewDownload(s, sel, done, more = {}) {
   let haveTimer = null, haveSeq = 0, allThere = false, queueBtn = null;
   const nothingNote = h("div", { class: "note ok-note hidden" });
   // space: the size against free space, less what's already on disk once that's counted
-  let haveBytes = 0, over = false;
+  let haveBytes = 0, haveFiles = 0, over = false;
   const spaceBox = h("div"), freeV = h("div", { class: "v" }, plan.free != null ? fmtBytes(plan.free) : "—");
   const showSpace = () => {
     const need = plan.size - (existing === "skip" ? haveBytes : 0);
@@ -1403,6 +1403,7 @@ async function reviewDownload(s, sel, done, more = {}) {
   };
   showSpace();
   function showQueue() {   // everything already there and skipped: nothing to queue
+    showFacts();
     const nothing = allThere && existing === "skip";
     showOpt();
     if (nothing && optsBox) optsBox.open = true;   // the way to check or replace them
@@ -1418,10 +1419,10 @@ async function reviewDownload(s, sel, done, more = {}) {
     try { r = await api(`/shares/${s.id}/ondisk`, { body: { ...(sel || {}), name: name.value.trim(), one_per_game: one } }); }
     catch (e) { haveLine.textContent = ""; return; }
     if (seq !== haveSeq) return;
-    allThere = false; haveBytes = 0;
+    allThere = false; haveBytes = 0; haveFiles = 0;
     if (!r.counted) { haveLine.textContent = " · not counted for a selection this large"; haveChoices.classList.remove("hidden"); showQueue(); return; }
     const any = r.files > 0 || r.partial > 0;
-    allThere = r.of > 0 && r.files >= r.of && !r.partial; haveBytes = r.bytes || 0;
+    allThere = r.of > 0 && r.files >= r.of && !r.partial; haveBytes = r.bytes || 0; haveFiles = r.files || 0;
     nothingNote.textContent = `Nothing to download: all ${r.of.toLocaleString()} file${r.of === 1 ? " is" : "s are"} already in ${r.dir}. To check or replace them, choose under Options.`;
     haveChoices.classList.toggle("hidden", !any);
     haveLine.textContent = !any ? " · none of these files are there yet"
@@ -1492,6 +1493,12 @@ async function reviewDownload(s, sel, done, more = {}) {
   }
   // one copy per game: when the selection takes whole system folders, each game's best release only
   const filesV = h("div", { class: "v" }, plan.files.toLocaleString()), sizeV = h("div", { class: "v" }, fmtBytes(plan.size));
+  // with what's there skipped: what it adds (a pick with one more system), the whole of it beside
+  function showFacts() {
+    const add = existing === "skip" && haveFiles > 0;
+    put(filesV, add ? [Math.max(0, plan.files - haveFiles).toLocaleString(), h("span", { class: "faint small" }, ` new of ${plan.files.toLocaleString()}`)] : plan.files.toLocaleString());
+    put(sizeV, add ? [fmtBytes(Math.max(0, plan.size - haveBytes)), h("span", { class: "faint small" }, ` of ${fmtBytes(plan.size)}`)] : fmtBytes(plan.size));
+  }
   const oneWords = (r) => one && r.one ? ` · ${r.one.games.toLocaleString()} games, ${r.one.left_out.toLocaleString()} files of other ${plan.regions_only ? "releases and regions" : "releases"} left out` : "";
   const oneNote = h("span", { class: "faint small" }, oneWords(plan));
   const regions = (plan.regions || []).join(", ");
@@ -1504,8 +1511,8 @@ async function reviewDownload(s, sel, done, more = {}) {
       ev.target.disabled = true;
       put(oneNote, " · ", h("span", { class: "spin" }), one ? " finding the best copy of each game…" : " counting it all again…");
       try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); } catch (e) { oneNote.textContent = ""; fail(e); return; } finally { ev.target.disabled = false; }
-      filesV.textContent = r.files.toLocaleString(); sizeV.textContent = fmtBytes(r.size);
-      plan.size = r.size;
+      plan.files = r.files; plan.size = r.size;
+      showFacts();
       oneNote.textContent = oneWords(r);
       countHave();
       showSpace();
@@ -1539,12 +1546,16 @@ async function reviewDownload(s, sel, done, more = {}) {
     folderPart, libPart,
     plan.active_jobs && plan.active_jobs.length ? h("div", { class: "note" }, `Another download from this share is ${plan.active_jobs[0].state}: this one starts when it finishes.`) : null,
   ], actions: [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : "Queue download", kind: "primary", ref: (b) => { queueBtn = b; if (lib) showTarget(); }, run: async () => {
-    const body = lib ? { ...(sel || {}), library: lib, label: more.label, one_per_game: one } : { ...(sel || {}), name: name.value.trim(), extract: mode, existing, label: more.label, one_per_game: one };
+    // what's there already is skipped: the job (and this) shows what it adds, not the whole pick again
+    const skipped = !lib && existing === "skip" ? { already: haveBytes, already_files: haveFiles } : {};
+    const body = lib ? { ...(sel || {}), library: lib, label: more.label, one_per_game: one } : { ...(sel || {}), name: name.value.trim(), extract: mode, existing, label: more.label, one_per_game: one, ...skipped };
     const was = queueBtn.textContent;
     put(queueBtn, h("span", { class: "spin" }), " Queueing…");
     let r;
     try { r = await api(`/shares/${s.id}/download`, { body }); } finally { queueBtn.textContent = was; }
-    toast(`Queued ${r.files.toLocaleString()} file${r.files === 1 ? "" : "s"} · ${fmtBytes(r.size)}${lib && inst ? " into " + inst.name : ""}`, "ok", { label: "View in Activity", href: "#/activity" });
+    const nNew = Math.max(0, r.files - (r.already_files || 0)), there = r.already_files || 0;
+    toast(`Queued ${there ? "the " : ""}${nNew.toLocaleString()} ${there ? "new " : ""}file${nNew === 1 ? "" : "s"} · ${fmtBytes(Math.max(0, r.size - (r.already || 0)))}${lib && inst ? " into " + inst.name : ""}` +
+      (there ? ` (${there.toLocaleString()} already there)` : ""), "ok", { label: "View in Activity", href: "#/activity" });
     if (done) done(r);
   } }] });
 }

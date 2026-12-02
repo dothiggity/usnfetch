@@ -1652,7 +1652,8 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) (any, err
 		}
 	}
 	o := app.AddOptions{Name: s.jobNameFor(ss, strings.TrimSpace(str(b["name"]))),
-		FileSel: sel.sel, Order: order, ExtractMode: mode, Existing: str(b["existing"]), Picked: picked, Size: sel.size}
+		FileSel: sel.sel, Order: order, ExtractMode: mode, Existing: str(b["existing"]), Picked: picked, Size: sel.size,
+		Already: int64(num(b["already"], 0)), AlreadyFiles: num(b["already_files"], 0)} // what the review found there: the job shows the rest
 	if id := str(b["library"]); id != "" { // into a library: each file where it goes on the device (library.go)
 		lib, ok := s.M.Settings.LibraryByID(id)
 		if !ok {
@@ -1677,7 +1678,7 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) (any, err
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"job": j.ID, "files": sel.count, "size": sel.size}, nil
+	return map[string]any{"job": j.ID, "files": sel.count, "size": sel.size, "already": o.Already, "already_files": o.AlreadyFiles}, nil
 }
 
 // shareFile streams a file straight from Usenet, honouring one HTTP range (players seek
