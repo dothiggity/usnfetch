@@ -42,8 +42,8 @@ func TestInside(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []System{{"SNES", "RetroBat/roms/snes", 2}, {"Mega Drive / Genesis", "RetroBat/roms/megadrive", 1}, {"Nintendo 64", "RetroBat/roms/n64", 1},
-		{"PlayStation", "RetroBat/roms/psx", 1}, {"PlayStation 3", "RetroBat/roms/ps3", 1}}
+	want := []System{{Name: "SNES", Folder: "RetroBat/roms/snes", Games: 2}, {Name: "Mega Drive / Genesis", Folder: "RetroBat/roms/megadrive", Games: 1}, {Name: "Nintendo 64", Folder: "RetroBat/roms/n64", Games: 1},
+		{Name: "PlayStation", Folder: "RetroBat/roms/psx", Games: 1}, {Name: "PlayStation 3", Folder: "RetroBat/roms/ps3", Games: 1}}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}

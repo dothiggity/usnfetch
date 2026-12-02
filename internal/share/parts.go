@@ -103,12 +103,24 @@ func parentOf(p string) string {
 }
 
 // homeOf: a system's own folder: its games folder, or the folder that's in for HyperSpin
-// ("Arcade/Sony Playstation 2", the games in its Roms).
+// ("Arcade/Sony Playstation 2", the games in its Roms; "Arcade/Sega CD", in its CDImages).
 func homeOf(sy System) string {
+	if sy.Home != "" {
+		return sy.Home
+	}
 	if b := strings.ToLower(path.Base(sy.Folder)); (b == "roms" || b == "games") && strings.Contains(sy.Folder, "/") {
 		return parentOf(sy.Folder)
 	}
 	return sy.Folder
+}
+
+// OwnName: what the build calls the system: its folder's name ("Nintendo Entertainment
+// System"), or HyperSpin's for it ("Commodore Amiga CD32"); not its games folder's ("Roms").
+func (sy System) OwnName() string {
+	if sy.Alias != "" {
+		return sy.Alias
+	}
+	return path.Base(homeOf(sy))
 }
 
 // SystemParts cuts the build up by system (see above); nil when it has fewer than two
@@ -133,6 +145,51 @@ type tdir struct {
 	did                 int64
 	name, path          string
 	size, count, nfiles int64
+}
+
+// tree: the build's folders, as systemParts reads them.
+type tree struct {
+	dirs []tdir
+	kids map[int64][]int
+	at   map[string]int // path -> its folder
+}
+
+// find: the folder at p, its names in any case ("Settings/MAME" for "Settings/Mame").
+func (t tree) find(p string) (string, bool) {
+	if _, ok := t.at[p]; ok {
+		return p, true
+	}
+	i, ok := t.at[""]
+	if !ok || p == "" {
+		return "", false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		next := -1
+		for _, k := range t.kids[t.dirs[i].did] {
+			if strings.EqualFold(t.dirs[k].name, seg) {
+				next = k
+				break
+			}
+		}
+		if next < 0 {
+			return "", false
+		}
+		i = next
+	}
+	return t.dirs[i].path, true
+}
+
+// children: the folders in folder p.
+func (t tree) children(p string) []tdir {
+	i, ok := t.at[p]
+	if !ok {
+		return nil
+	}
+	var out []tdir
+	for _, k := range t.kids[t.dirs[i].did] {
+		out = append(out, t.dirs[k])
+	}
+	return out
 }
 
 // whole: false when a front-end's settings file couldn't be read (worth another go).
@@ -175,13 +232,20 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	}
 
 	pt = &Parts{Size: dirs[root].size, Files: dirs[root].count}
+	for _, sy := range systems {
+		pt.Systems = append(pt.Systems, SystemPart{System: sy})
+	}
 	homes := map[string]int{} // a system's own folder -> its part
 	roots := map[string]int{} // folders holding systems' own folders -> how many
-	for i, sy := range systems {
-		pt.Systems = append(pt.Systems, SystemPart{System: sy})
-		homes[homeOf(sy)] = i
-		roots[parentOf(homeOf(sy))]++
+	place := func() {
+		clear(homes)
+		clear(roots)
+		for i, sp := range pt.Systems {
+			homes[homeOf(sp.System)] = i
+			roots[parentOf(homeOf(sp.System))]++
+		}
 	}
+	place()
 	gamesAt, most := "", -1 // the folder holding the most of them
 	for r, n := range roots {
 		if n > most || n == most && r < gamesAt {
@@ -219,12 +283,46 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		})
 	}
 
-	// what the front-end's settings say: other names of systems, and which use each emulator
-	fe := frontendInfo(pt, at, read)
+	// what the front-end's settings say: other names of systems, systems kept elsewhere, and
+	// which use each emulator
+	fe := frontendInfo(pt, tree{dirs, kids, at}, read)
 	whole = fe.whole
+	if len(fe.more) > 0 {
+		for _, sy := range fe.more {
+			i, ok := at[sy.Folder]
+			if !ok {
+				continue
+			}
+			g, err := ix.gamesAt(sy.Name, sy.Folder, dirs[i].did)
+			if err != nil {
+				return nil, false, err
+			}
+			if len(g) > 0 {
+				sy.Games = int64(len(g))
+				pt.Systems = append(pt.Systems, SystemPart{System: sy})
+			}
+		}
+		sort.SliceStable(pt.Systems, func(i, j int) bool {
+			a, b := pt.Systems[i], pt.Systems[j]
+			if a.Games != b.Games {
+				return a.Games > b.Games
+			}
+			return a.Name < b.Name
+		})
+		place()
+	}
 	byKey := map[string]int{} // a system's folder name (or another name for it), lower case -> its part
+	isSystem := map[string]bool{}
 	for i, sp := range pt.Systems {
 		byKey[strings.ToLower(path.Base(homeOf(sp.System)))] = i
+		isSystem[sp.Folder] = true
+	}
+	for i, sp := range pt.Systems {
+		if a := strings.ToLower(sp.Alias); a != "" {
+			if _, taken := byKey[a]; !taken {
+				byKey[a] = i
+			}
+		}
 	}
 	for name, folder := range fe.aliases {
 		for i, sp := range pt.Systems {
@@ -237,7 +335,12 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		pt.UsesKnown = true
 		for i := range pt.Emulators {
 			e := &pt.Emulators[i]
-			e.Systems, e.Also = append([]string{}, fe.uses[e.Folder]...), append([]string{}, fe.also[e.Folder]...)
+			for _, f := range fe.uses[e.Folder] {
+				if isSystem[f] {
+					e.Systems = append(e.Systems, f)
+				}
+			}
+			e.Systems, e.Also = append([]string{}, e.Systems...), append([]string{}, fe.also[e.Folder]...)
 			sort.Strings(e.Systems)
 			sort.Strings(e.Also)
 		}

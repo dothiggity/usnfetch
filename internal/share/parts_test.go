@@ -175,6 +175,12 @@ extra RetroBat/bios/Mupen64plus/hires_texture`)
 // adventure games whose names look like systems isn't the games folder); its databases,
 // media and RocketLauncher's settings and media go with it; RocketLauncher says which
 // emulators each uses.
+//   - A folder named otherwise for the same system is its (Amiga CD32); games in a folder
+//     holding all of the system's are there (Sega CD's CDImages), not in one game's.
+//   - RocketLauncher's settings are found in any case (MAME's for Arcade/Mame). Where it
+//     keeps a system's games (Rom_Path) makes a wheel of another's games another name for it
+//     (Capcom Classics), and a folder of no system's a system (Taito Type X's games in
+//     RocketLauncher); not one in the emulators or the media (a wheel of videos).
 func TestPartsHyperSpin(t *testing.T) {
 	files := map[string]int64{
 		"Arcade/HyperSpin.exe": 0, "Arcade/Databases/Main Menu/Main Menu.xml": 0,
@@ -188,27 +194,69 @@ func TestPartsHyperSpin(t *testing.T) {
 		"Arcade/RocketLauncher/Settings/Nintendo 64/Emulators.ini": 0, "Arcade/RocketLauncher/Settings/Sony Playstation 2/Emulators.ini": 0,
 		"Arcade/RocketLauncher/Media/Bezels/Nintendo 64/bezel.png": 0, "Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2/bezel.png": 0,
 		"Arcade/Emulators/RetroArch/retroarch.exe": 0, "Arcade/Emulators/PCSX2/pcsx2.exe": 0, "Arcade/Emulators/ScummVM/scummvm.exe": 0,
+
+		"Arcade/Databases/Commodore Amiga CD32/Commodore Amiga CD32.xml": 0, "Arcade/Media/Commodore Amiga CD32/Video/Sky Lantern (Europe).mp4": 0,
+		"Arcade/Amiga CD32/roms/Sky Lantern (Europe).iso": 0, "Arcade/Amiga CD32/roms/Moss Engine (Europe).iso": 0,
+		"Arcade/Databases/Sega CD/Sega CD.xml": 0, "Arcade/Sega CD/CDImages/Dune Rider (USA).chd": 0, "Arcade/Sega CD/CDImages/Tide Pool (USA).chd": 0,
+		"Arcade/Databases/Taito Type X2/Taito Type X2.xml": 0, "Arcade/Taito Type X2/Brawl Kings/game.exe": 0, "Arcade/Taito Type X2/Brawl Kings/data.bin": 0,
+
+		"Arcade/Databases/MAME/MAME.xml": 0, "Arcade/Mame/roms/rallyx.zip": 0, "Arcade/Mame/roms/digdug.zip": 0,
+		"Arcade/Media/MAME/Images/Wheel/rallyx.png": 0, "Arcade/RocketLauncher/Settings/MAME/Emulators.ini": 0, "Arcade/Emulators/MAME/mame.exe": 0,
+		"Arcade/Databases/Capcom Classics/Capcom Classics.xml": 0, "Arcade/Media/Capcom Classics/Images/Wheel/digdug.png": 0,
+		"Arcade/RocketLauncher/Settings/Capcom Classics/Emulators.ini": 0, "Arcade/Databases/Taito Type X/Taito Type X.xml": 0,
+		"Arcade/RocketLauncher/Settings/Taito Type X/Emulators.ini": 0, "Arcade/Emulators/PCLauncher/PCLauncher.exe": 0,
+		"Arcade/RocketLauncher/Taito Type X/Games/Neon Drift/game.exe": 0, "Arcade/RocketLauncher/Taito Type X/Games/Steel Comet/game.exe": 0,
+		"Arcade/Databases/Old Adverts/Old Adverts.xml": 0, "Arcade/RocketLauncher/Settings/Old Adverts/Emulators.ini": 0,
+		"Arcade/Media/Old Adverts/Video/Advert 1.flv": 0, "Arcade/Media/Old Adverts/Video/Advert 2.flv": 0,
+		"Arcade/Databases/Game Pocket/Game Pocket.xml": 0, "Arcade/RocketLauncher/Settings/Game Pocket/Emulators.ini": 0,
+		"Arcade/Emulators/RetroArch/downloads/pocket1.zip": 0, "Arcade/Emulators/RetroArch/downloads/pocket2.zip": 0,
 	}
 	for i := 0; i < 6; i++ { // adventure games, each in a folder named like "(CD DOS)"
 		files[fmt.Sprintf("Arcade/ScummVM/roms/Quest %d (CD DOS)/data%d.%03d", i, i, i)] = 0
 	}
 	ix := testBuild(t, files)
 	sys, err := ix.Inside()
-	if err != nil || len(sys) != 3 {
-		t.Fatalf("systems: %+v %v", sys, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range sys {
+		got = append(got, fmt.Sprintf("%s: %s, %d", s.Name, s.Folder, s.Games))
+	}
+	sort.Strings(got)
+	if want := `Amiga CD32: Arcade/Amiga CD32/roms, 2
+MAME: Arcade/Mame/roms, 2
+Mega CD / Sega CD: Arcade/Sega CD/CDImages, 2
+Nintendo 64: Arcade/Nintendo 64/Roms, 2
+PlayStation 2: Arcade/Sony Playstation 2/Roms, 2
+ScummVM: Arcade/ScummVM/roms, 6
+Taito Type X2: Arcade/Taito Type X2, 1`; strings.Join(got, "\n") != want {
+		t.Errorf("systems:\n%s\nwant:\n%s", strings.Join(got, "\n"), want)
 	}
 	pt, err := ix.SystemParts(testReader(map[string]string{
-		"Arcade/RocketLauncher/Settings/Global Emulators.ini":             "\xef\xbb\xbf[PCSX2]\r\nEmu_Path=..\\Emulators\\PCSX2\\pcsx2.exe\r\n[RetroArch]\nEmu_Path=..\\Emulators\\RetroArch\\retroarch.exe\n",
+		"Arcade/RocketLauncher/Settings/Global Emulators.ini":             "\xef\xbb\xbf[PCSX2]\r\nEmu_Path=..\\Emulators\\PCSX2\\pcsx2.exe\r\n[RetroArch]\nEmu_Path=..\\Emulators\\RetroArch\\retroarch.exe\n[PCLauncher]\nEmu_Path=..\\Emulators\\PCLauncher\\PCLauncher.exe\n",
 		"Arcade/RocketLauncher/Settings/Nintendo 64/Emulators.ini":        "[ROMS]\nDefault_Emulator=RetroArch\nRom_Path=..\\Nintendo 64\\Roms\n",
 		"Arcade/RocketLauncher/Settings/Sony Playstation 2/Emulators.ini": "[ROMS]\nDefault_Emulator=PCSX2\n; a comment\n",
+		"Arcade/RocketLauncher/Settings/MAME/Emulators.ini":               "[ROMS]\nDefault_Emulator=MAME\nRom_Path=..\\Mame\\roms\n[MAME]\nEmu_Path=..\\Emulators\\MAME\\mame.exe\n",
+		"Arcade/RocketLauncher/Settings/Capcom Classics/Emulators.ini":    "[ROMS]\nDefault_Emulator=MAME\nRom_Path=..\\MAME\\roms\n",
+		"Arcade/RocketLauncher/Settings/Taito Type X/Emulators.ini":       "[ROMS]\nDefault_Emulator=PCLauncher\nRom_Path=.\\Taito Type X\\Games\n",
+		"Arcade/RocketLauncher/Settings/Old Adverts/Emulators.ini":        "[ROMS]\nDefault_Emulator=PCLauncher\nRom_Path=..\\Media\\Old Adverts\\Video\n",
+		"Arcade/RocketLauncher/Settings/Game Pocket/Emulators.ini":        "[ROMS]\nDefault_Emulator=RetroArch\nRom_Path=..\\emulators\\RetroArch\\downloads\n",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkParts(t, pt, HyperSpin, "Arcade", "Arcade/Emulators", `
+Arcade/Amiga CD32/roms: Arcade/Amiga CD32, Arcade/Databases/Commodore Amiga CD32, Arcade/Media/Commodore Amiga CD32
+Arcade/Mame/roms: Arcade/Databases/Capcom Classics, Arcade/Databases/MAME, Arcade/Mame, Arcade/Media/Capcom Classics, Arcade/Media/MAME, Arcade/RocketLauncher/Settings/Capcom Classics, Arcade/RocketLauncher/Settings/MAME
 Arcade/Nintendo 64/Roms: Arcade/Databases/Nintendo 64, Arcade/Media/Nintendo 64, Arcade/Nintendo 64, Arcade/RocketLauncher/Media/Bezels/Nintendo 64, Arcade/RocketLauncher/Settings/Nintendo 64
+Arcade/RocketLauncher/Taito Type X/Games: Arcade/Databases/Taito Type X, Arcade/RocketLauncher/Settings/Taito Type X, Arcade/RocketLauncher/Taito Type X
 Arcade/ScummVM/roms: Arcade/Databases/ScummVM, Arcade/ScummVM
+Arcade/Sega CD/CDImages: Arcade/Databases/Sega CD, Arcade/Sega CD
 Arcade/Sony Playstation 2/Roms: Arcade/Databases/Sony Playstation 2, Arcade/Media/Sony Playstation 2, Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2, Arcade/RocketLauncher/Settings/Sony Playstation 2, Arcade/Sony Playstation 2
+Arcade/Taito Type X2: Arcade/Databases/Taito Type X2, Arcade/Taito Type X2
+emulator Arcade/Emulators/MAME: Arcade/Mame/roms
+emulator Arcade/Emulators/PCLauncher: Arcade/RocketLauncher/Taito Type X/Games
 emulator Arcade/Emulators/PCSX2: Arcade/Sony Playstation 2/Roms
 emulator Arcade/Emulators/RetroArch: Arcade/Nintendo 64/Roms
 emulator Arcade/Emulators/ScummVM: `)

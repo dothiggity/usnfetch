@@ -20,6 +20,8 @@ type System struct {
 	Name   string `json:"name"`   // for people: "SNES", "PlayStation", "Nintendo 64"
 	Folder string `json:"folder"` // its folder in the share
 	Games  int64  `json:"games"`
+	Home   string `json:"-"` // HyperSpin: the system's own folder ("Arcade/Sega CD", its games in CDImages)
+	Alias  string `json:"-"` // HyperSpin: its name there, when its folder is named otherwise ("Commodore Amiga CD32")
 }
 
 // notGame: file types in a system folder that are not games.
@@ -338,14 +340,16 @@ func (ix *Index) GameFilesIn(folder string, names []string) (map[string][]GameFi
 
 // subdir: a folder of the tree.
 type subdir struct {
-	did        int64
-	name, path string
-	files      int64 // in it and below
+	did         int64
+	name, path  string
+	files       int64 // in it and below
+	size, own   int64 // bytes in it and below; files in it
+	home, alias string
 }
 
 // subdirs: the folders in folder did.
 func (ix *Index) subdirs(did int64) ([]subdir, error) {
-	r, err := ix.db.Query("SELECT did, name, path, count FROM dirs WHERE parent = ?", did)
+	r, err := ix.db.Query("SELECT did, name, path, count, size, nfiles FROM dirs WHERE parent = ?", did)
 	if err != nil {
 		return nil, err
 	}
@@ -354,21 +358,52 @@ func (ix *Index) subdirs(did int64) ([]subdir, error) {
 	for r.Next() {
 		var d subdir
 		var n, p sql.NullString
-		var c sql.NullInt64
-		if err := r.Scan(&d.did, &n, &p, &c); err != nil {
+		var c, z, o sql.NullInt64
+		if err := r.Scan(&d.did, &n, &p, &c, &z, &o); err != nil {
 			return nil, err
 		}
-		d.name, d.path, d.files = n.String, p.String, c.Int64
+		d.name, d.path, d.files, d.size, d.own = n.String, p.String, c.Int64, z.Int64, o.Int64
 		out = append(out, d)
 	}
 	return out, r.Err()
+}
+
+// looseKey: a name's letters and digits in lower case, a 0 after a letter read as an O
+// ("Panasonic 3D0"), for names spaced, cased or punctuated otherwise ("NEC PC-Engine CD").
+func looseKey(s string) string {
+	var b strings.Builder
+	letter := false
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case r == '0' && letter:
+			b.WriteByte('o')
+		case unicode.IsLetter(r):
+			b.WriteRune(r)
+			letter = true
+		case unicode.IsDigit(r):
+			b.WriteRune(r)
+			letter = false
+		default:
+			letter = false
+		}
+	}
+	return b.String()
+}
+
+// sameSystemName: two names of one system: the same but for spacing, case and punctuation, or
+// names of the same console ("Amiga CD32", "Commodore Amiga CD32").
+func sameSystemName(a, b string) bool {
+	return looseKey(a) == looseKey(b) || looseKey(SystemName(a)) == looseKey(SystemName(b))
 }
 
 // hyperSpinSystems: a HyperSpin build's systems, as Games has them (the system's folder name,
 // and where its games are), and how many files those hold. HyperSpin keeps a folder per system
 // ("Arcade/Sony Playstation 2", the games loose or in its Roms folder) beside its Databases
 // folder, which has a folder for each of its systems: the front-end's own list of them, so a
-// folder there named like nothing in it (Emulators, Media, RocketLauncher) isn't one.
+// folder there named like nothing in it (Emulators, Media, RocketLauncher) isn't one. A folder
+// named otherwise for the same system is its (Arcade/Amiga CD32 for "Commodore Amiga CD32"),
+// when it's the only one. Games in one folder that holds nearly all of the system's, not
+// Roms or Games, are there too (Sega CD's CDImages), unless it's one game's (a program in it).
 func (ix *Index) hyperSpinSystems() ([]subdir, int64, error) {
 	rows, err := ix.db.Query("SELECT did, parent FROM dirs WHERE lower(name) = 'databases' AND did != 0")
 	if err != nil {
@@ -391,31 +426,83 @@ func (ix *Index) hyperSpinSystems() ([]subdir, int64, error) {
 		if err != nil {
 			return nil, 0, err
 		}
+		var names []string // as Databases names them
 		has := map[string]bool{}
 		for _, l := range listed {
 			if n := strings.ToLower(l.name); n != "main menu" {
+				names = append(names, l.name)
 				has[n] = true
 			}
 		}
+		sort.Strings(names)
 		kids, err := ix.subdirs(c.parent)
 		if err != nil {
 			return nil, 0, err
 		}
+		sort.Slice(kids, func(i, j int) bool { return kids[i].name < kids[j].name })
+		listedAs := map[int]string{} // a folder of kids -> the system Databases names it
+		used := map[string]bool{}
+		for i, k := range kids {
+			if has[strings.ToLower(k.name)] {
+				listedAs[i], used[strings.ToLower(k.name)] = k.name, true
+			}
+		}
+		for _, same := range []func(a, b string) bool{
+			func(a, b string) bool { return looseKey(a) == looseKey(b) }, sameSystemName,
+		} {
+			for i, k := range kids {
+				if _, ok := listedAs[i]; ok {
+					continue
+				}
+				var hit []string
+				for _, n := range names {
+					if !used[strings.ToLower(n)] && same(k.name, n) {
+						hit = append(hit, n)
+					}
+				}
+				if len(hit) == 1 {
+					listedAs[i], used[strings.ToLower(hit[0])] = hit[0], true
+				}
+			}
+		}
 		var out []subdir
 		var files int64
-		for _, k := range kids {
-			if !has[strings.ToLower(k.name)] {
+		for i, k := range kids {
+			n, ok := listedAs[i]
+			if !ok {
 				continue
+			}
+			k.home = k.path
+			if !strings.EqualFold(n, k.name) {
+				k.alias = n
 			}
 			subs, err := ix.subdirs(k.did)
 			if err != nil {
 				return nil, 0, err
 			}
-			for _, s := range subs {
-				if n := strings.ToLower(s.name); n == "roms" || n == "games" {
-					k.did, k.path, k.files = s.did, s.path, s.files // the name stays the system's
+			games, named := -1, false
+			for j, s := range subs {
+				if l := strings.ToLower(s.name); l == "roms" || l == "games" {
+					games, named = j, true
 					break
 				}
+				if k.own == 0 && k.size > 0 && s.size*10 >= k.size*9 {
+					games = j
+				}
+			}
+			if games >= 0 && !named {
+				// not one game's folder, its program beside its data (Taito Type X2's one game)
+				var programs int
+				if err := ix.db.QueryRow("SELECT count(*) FROM dir_files WHERE did = ? AND (lower(name) LIKE '%.exe' OR lower(name) LIKE '%.dll')", subs[games].did).Scan(&programs); err != nil {
+					return nil, 0, err
+				}
+				if programs > 0 {
+					games = -1
+				}
+			}
+			if games >= 0 {
+				s := subs[games]
+				k.did, k.path, k.files = s.did, s.path, s.files // the name stays the system's
 			}
 			out = append(out, k)
 			files += k.files
@@ -478,7 +565,37 @@ func (ix *Index) Games() ([]System, []Game, error) {
 	if systems == nil {
 		return nil, nil, nil
 	}
-	entries := func(q string, did int64) ([]entry, error) {
+	var out []System
+	var games []Game
+	for _, d := range systems {
+		if mediaDir[strings.ToLower(d.name)] || strings.EqualFold(d.name, "bios") {
+			continue
+		}
+		name := SystemName(d.name)
+		if d.alias != "" {
+			name = SystemName(d.alias)
+		}
+		g, err := ix.gamesAt(name, d.path, d.did)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(g) > 0 {
+			out = append(out, System{Name: name, Folder: d.path, Games: int64(len(g)), Home: d.home, Alias: d.alias})
+			games = append(games, g...)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Games != out[j].Games {
+			return out[i].Games > out[j].Games
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, games, nil
+}
+
+// gamesAt: the games of system folder did (at folder), as Games counts them.
+func (ix *Index) gamesAt(system, folder string, did int64) ([]Game, error) {
+	entries := func(q string) ([]entry, error) {
 		r, err := ix.db.Query(q, did)
 		if err != nil {
 			return nil, err
@@ -493,31 +610,13 @@ func (ix *Index) Games() ([]System, []Game, error) {
 		}
 		return out, r.Err()
 	}
-	var out []System
-	var games []Game
-	for _, d := range systems {
-		if mediaDir[strings.ToLower(d.name)] || strings.EqualFold(d.name, "bios") {
-			continue
-		}
-		files, err := entries("SELECT df.name, f.size, 1 FROM dir_files df JOIN files f ON f.fid = df.fid WHERE df.did = ?", d.did)
-		if err != nil {
-			return nil, nil, err
-		}
-		dirs, err := entries("SELECT name, size, count FROM dirs WHERE parent = ?", d.did)
-		if err != nil {
-			return nil, nil, err
-		}
-		name := SystemName(d.name)
-		if g := gamesIn(name, d.path, files, dirs); len(g) > 0 {
-			out = append(out, System{Name: name, Folder: d.path, Games: int64(len(g))})
-			games = append(games, g...)
-		}
+	files, err := entries("SELECT df.name, f.size, 1 FROM dir_files df JOIN files f ON f.fid = df.fid WHERE df.did = ?")
+	if err != nil {
+		return nil, err
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Games != out[j].Games {
-			return out[i].Games > out[j].Games
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out, games, nil
+	dirs, err := entries("SELECT name, size, count FROM dirs WHERE parent = ?")
+	if err != nil {
+		return nil, err
+	}
+	return gamesIn(system, folder, files, dirs), nil
 }

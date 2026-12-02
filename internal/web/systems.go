@@ -31,7 +31,7 @@ func (s *Server) systemRoutes() {
 		systems := make([]map[string]any, 0, len(pt.Systems))
 		rest, restFiles := pt.Size, pt.Files
 		for _, sp := range pt.Systems {
-			systems = append(systems, map[string]any{"name": sp.Name, "folder": sp.Folder, "games": sp.Games, "size": sp.Size, "files": sp.Files})
+			systems = append(systems, map[string]any{"name": sp.Name, "own": sp.OwnName(), "folder": sp.Folder, "games": sp.Games, "size": sp.Size, "files": sp.Files})
 			rest, restFiles = rest-sp.Size, restFiles-sp.Files
 		}
 		emus := make([]map[string]any, 0, len(pt.Emulators))

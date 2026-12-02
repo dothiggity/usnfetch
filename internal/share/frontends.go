@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"encoding/xml"
 	"path"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +75,7 @@ func (ix *Index) frontend(dirs []tdir, kids map[int64][]int, at map[string]int, 
 // feInfo: what a front-end's settings say.
 type feInfo struct {
 	aliases map[string]string   // another name for a system -> its games folder
+	more    []System            // systems the folders alone don't show (no game counts yet)
 	uses    map[string][]string // an emulator's folder -> the games folders of the systems that use it; nil: not known
 	also    map[string][]string // an emulator's folder -> what else uses it, by the front-end's names for them
 	whole   bool                // every file there was read (none failed)
@@ -82,7 +85,7 @@ type feInfo struct {
 // platforms whose games folder is named otherwise) and Data/Emulators.xml; RetroBat's
 // es_systems.cfg; RocketLauncher's Emulators.ini files for HyperSpin. Batocera's emulators
 // are part of it, not the build.
-func frontendInfo(pt *Parts, at map[string]int, read ReadFile) feInfo {
+func frontendInfo(pt *Parts, t tree, read ReadFile) feInfo {
 	var failed atomic.Bool
 	get := func(p string, max int64) []byte {
 		if read == nil {
@@ -115,9 +118,7 @@ func frontendInfo(pt *Parts, at map[string]int, read ReadFile) feInfo {
 			}
 		}
 	case HyperSpin:
-		if len(pt.Emulators) > 0 {
-			fe.uses = hyperSpinUses(pt, at, get)
-		}
+		fe.aliases, fe.more, fe.uses = hyperSpinSettings(pt, t, get)
 	}
 	fe.whole = !failed.Load()
 	return fe
@@ -333,61 +334,175 @@ func retroBatUses(pt *Parts, data []byte) map[string][]string {
 	return uses
 }
 
-// hyperSpinUses: which systems use each emulator, from RocketLauncher's settings: a system's
-// Emulators.ini names its default emulator and any of its own, each found by its Emu_Path
-// there or in Global Emulators.ini. nil without RocketLauncher's settings.
-func hyperSpinUses(pt *Parts, at map[string]int, get func(string, int64) []byte) map[string][]string {
-	settings := ""
-	for _, p := range []string{path.Join(pt.Base, "RocketLauncher", "Settings"), path.Join(parentOf(pt.Base), "RocketLauncher", "Settings")} {
-		if _, ok := at[p]; ok {
-			settings = p
+// hyperSpinSettings: what RocketLauncher's settings say of a HyperSpin build's systems (all
+// nil without them). Each system HyperSpin lists (Databases) has a folder there, found in any
+// case (Settings/MAME for Arcade/Mame), whose Emulators.ini names:
+//   - its default emulator and any of its own, each found by its Emu_Path there or in Global
+//     Emulators.ini (uses);
+//   - where its games are (Rom_Path, from RocketLauncher's folder; several split by |). A
+//     system whose games are all one other's is another name for it (aliases: "Capcom
+//     Classics", a wheel of MAME's games). One whose games are in a single folder of no
+//     system that holds none, and isn't the emulators' or in the folders of every system's
+//     media and settings (a wheel of videos in Media), is a system the folders alone don't
+//     show (more: Windows 3.x games in Win3xO, Taito Type X's in RocketLauncher).
+func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (aliases map[string]string, more []System, uses map[string][]string) {
+	var rl, settings string // RocketLauncher's folder, its settings
+	for _, p := range []string{path.Join(pt.Base, "RocketLauncher"), path.Join(parentOf(pt.Base), "RocketLauncher")} {
+		if s, ok := t.find(path.Join(p, "Settings")); ok {
+			rl, settings = parentOf(s), s
 			break
 		}
 	}
 	if settings == "" {
-		return nil
+		return nil, nil, nil
 	}
+	folderOf := map[string]string{} // a system's name, lower case -> its folder in the settings
+	for _, d := range t.children(settings) {
+		folderOf[strings.ToLower(d.name)] = d.path
+	}
+	sysOf := map[string]string{} // a system's name, lower case -> its games folder
+	for _, sp := range pt.Systems {
+		for _, n := range []string{sp.Alias, path.Base(homeOf(sp.System))} {
+			if _, taken := sysOf[strings.ToLower(n)]; n != "" && !taken {
+				sysOf[strings.ToLower(n)] = sp.Folder
+			}
+		}
+	}
+	// the systems HyperSpin lists, and the build's (when they're named otherwise)
+	var names []string
+	seen := map[string]bool{}
+	add := func(n string) {
+		if l := strings.ToLower(n); folderOf[l] != "" && !seen[l] && l != "main menu" {
+			names, seen[l] = append(names, n), true
+		}
+	}
+	if db, ok := t.find(path.Join(pt.Base, "Databases")); ok {
+		for _, d := range t.children(db) {
+			add(d.name)
+		}
+	}
+	for n := range sysOf {
+		add(path.Base(folderOf[n]))
+	}
+	sort.Strings(names)
 	global := iniSections(get(path.Join(settings, "Global Emulators.ini"), 4<<20))
-	own := make([]map[string]map[string]string, len(pt.Systems))
+	own := make([]map[string]map[string]string, len(names))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
-	for i, sp := range pt.Systems {
+	for i, n := range names {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			own[i] = iniSections(get(path.Join(settings, path.Base(homeOf(sp.System)), "Emulators.ini"), 4<<20))
+			own[i] = iniSections(get(path.Join(folderOf[strings.ToLower(n)], "Emulators.ini"), 4<<20))
 		}()
 	}
 	wg.Wait()
 	if global == nil && !anyMap(own) {
-		return nil
+		return nil, nil, nil
 	}
-	uses := map[string][]string{}
+
+	// where each one's games are: a system's (by its name, or where they are), or a system of its own
+	homeIn := func(p string) string { // the games folder of the system p is in, "" if none
+		for _, sp := range pt.Systems {
+			if within(p, homeOf(sp.System)) {
+				return sp.Folder
+			}
+		}
+		for _, sy := range more {
+			if within(p, homeOf(sy)) {
+				return sy.Folder
+			}
+		}
+		return ""
+	}
+	holds := func(p string) bool { // folder p holds a system's, the emulators or RocketLauncher's settings
+		for _, sp := range pt.Systems {
+			if within(homeOf(sp.System), p) {
+				return true
+			}
+		}
+		for _, sy := range more {
+			if within(homeOf(sy), p) {
+				return true
+			}
+		}
+		return pt.EmuDir != "" && within(pt.EmuDir, p) || within(settings, p)
+	}
+	var apart []string // the emulators, and the folders of every system's media and settings: no system's games
+	for _, p := range []string{pt.EmuDir, path.Join(pt.Base, "Media"), path.Join(pt.Base, "Databases"), path.Join(rl, "Media"), settings} {
+		if f, ok := t.find(p); ok {
+			apart = append(apart, f)
+		}
+	}
+	aliases = map[string]string{}
+	gamesOf := make([]string, len(names)) // the games folder of the system each one is
+	for i, n := range names {
+		if f, ok := sysOf[strings.ToLower(n)]; ok {
+			gamesOf[i] = f
+			continue
+		}
+		var at []string // where its games are, as the share names them (not those in another of them)
+		for _, rp := range strings.Split(own[i]["roms"]["rom_path"], "|") {
+			if wp := winPath(rl, rp); wp != "" {
+				if p, ok := t.find(wp); ok && !slices.Contains(at, p) {
+					at = append(at, p)
+				}
+			}
+		}
+		all := slices.Clone(at)
+		at = slices.DeleteFunc(at, func(p string) bool {
+			return slices.ContainsFunc(all, func(q string) bool { return q != p && within(p, q) })
+		})
+		of := map[string]bool{} // the systems those are in ("": none)
+		for _, p := range at {
+			of[homeIn(p)] = true
+		}
+		switch {
+		case len(of) != 1:
+		case !of[""]:
+			for f := range of {
+				aliases[n], gamesOf[i] = f, f
+			}
+		case len(at) == 1 && !slices.ContainsFunc(apart, func(a string) bool { return within(at[0], a) }):
+			sy := System{Name: SystemName(n), Folder: at[0], Alias: n}
+			if sy.Home = homeOf(sy); !holds(sy.Home) {
+				more, gamesOf[i] = append(more, sy), sy.Folder
+			}
+		}
+	}
+	if len(pt.Emulators) == 0 {
+		return aliases, more, nil
+	}
+
+	uses = map[string][]string{}
 	for i, secs := range own {
-		names := map[string]bool{}
+		if gamesOf[i] == "" {
+			continue
+		}
+		emus := map[string]bool{}
 		if d := secs["roms"]["default_emulator"]; d != "" {
-			names[strings.ToLower(d)] = true
+			emus[strings.ToLower(d)] = true
 		}
 		for s := range secs {
 			if s != "roms" && s != "" {
-				names[s] = true
+				emus[s] = true
 			}
 		}
-		for n := range names {
-			p := secs[n]["emu_path"]
+		for e := range emus {
+			p := secs[e]["emu_path"]
 			if p == "" {
-				p = global[n]["emu_path"]
+				p = global[e]["emu_path"]
 			}
 			f := emulatorFolder(pt, p)
 			if f == "" {
-				f = emulatorFolder(pt, n)
+				f = emulatorFolder(pt, e)
 			}
-			addUse(uses, f, pt.Systems[i].Folder)
+			addUse(uses, f, gamesOf[i])
 		}
 	}
-	return uses
+	return aliases, more, uses
 }
 
 func anyMap(ms []map[string]map[string]string) bool {

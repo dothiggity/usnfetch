@@ -1570,12 +1570,13 @@ async function pickSystemsDialog(s) {
 
   const filt = h("input", { class: "input", type: "search", placeholder: "Filter systems…", oninput: () => drawSystems() });
   const sysBox = h("div", { class: "syspick" }), emuBox = h("div", { class: "syspick short" }), extraBox = h("div", { class: "syspick short" }), sums = h("div");
-  const shown = () => { const w = filt.value.trim().toLowerCase(); return systems.filter((x) => !w || `${x.name} ${x.folder.split("/").pop()}`.toLowerCase().includes(w)); };
+  const ownName = (x) => x.own || x.folder.split("/").pop();   // what the build calls it (not "Roms")
+  const shown = () => { const w = filt.value.trim().toLowerCase(); return systems.filter((x) => !w || `${x.name} ${ownName(x)}`.toLowerCase().includes(w)); };
   const setAll = (on) => { for (const x of shown()) on ? picked.add(x.folder) : picked.delete(x.folder); changed(); };
   function drawSystems() {
     const list = shown();
     put(sysBox, list.length ? list.map((x) => {
-      const own = x.folder.split("/").pop();   // a LaunchBox platform's own name, when it's shown by another
+      const own = ownName(x);   // a LaunchBox platform's or HyperSpin system's own name, when it's shown by another
       return row(picked.has(x.folder), (ev) => { ev.target.checked ? picked.add(x.folder) : picked.delete(x.folder); changed(false); },
         x.name, own.toLowerCase() !== x.name.toLowerCase() ? own : "", `${x.games.toLocaleString()} game${x.games === 1 ? "" : "s"}`, x.size);
     }) : h("div", { class: "faint small", style: { padding: "8px 11px" } }, "No system matches that."));
@@ -1586,7 +1587,7 @@ async function pickSystemsDialog(s) {
   }
   function drawUse() {
     const l = unticked();
-    useBtn.hidden = !l.length;
+    useBtn.classList.toggle("hidden", !l.length);
     useBtn.textContent = `Tick the ${l.length === 1 ? "one" : l.length} your systems use (${fmtBytes(l.reduce((a, e) => a + e.size, 0))})`;
   }
   function drawExtras() {
