@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -202,5 +203,13 @@ func TestPickSystemsBios(t *testing.T) {
 		if strings.Join(got, " ") != c.want {
 			t.Errorf("%v %v: BIOS folder files\n  %s\nwant\n  %s", c.systems, c.extras, strings.Join(got, " "), c.want)
 		}
+	}
+	// what goes first: the system's games, then what goes with it (its BIOS), then the rest
+	sel, err := pickSystems(ix, nil, []string{"RetroBat/roms/psx"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(sel.order); got != "[[RetroBat/roms/psx/] [RetroBat/bios/scph5501.bin]]" {
+		t.Errorf("order %s", got)
 	}
 }

@@ -133,6 +133,37 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 		}
 	}
 	out := &selection{label: pickLabel(names), sizes: map[string]int64{}}
+	// the picked systems' games download first, then what goes with them, then the rest
+	var games, with []string
+	for _, sp := range pt.Systems {
+		if !want[sp.Folder] {
+			continue
+		}
+		games = append(games, sp.Folder+"/")
+		for _, f := range sp.Folders {
+			if f != sp.Folder {
+				with = append(with, f+"/")
+			}
+		}
+		with = append(with, sp.Paths...)
+	}
+	for _, e := range pt.Emulators {
+		if wantEmu[e.Folder] {
+			with = append(with, e.Folder+"/")
+		}
+	}
+	for _, b := range pt.Bios {
+		switch {
+		case !slices.ContainsFunc(b.Systems, func(f string) bool { return want[f] }):
+		case b.Folder:
+			with = append(with, b.Path+"/")
+		default:
+			with = append(with, b.Path)
+		}
+	}
+	if len(games) > 0 {
+		out.order = [][]string{games, with}
+	}
 	if len(skipDir) == 0 && len(skipFile) == 0 { // all of it
 		out.folders, out.count, out.size = []string{""}, pt.Files, pt.Size
 		return out, nil

@@ -1361,6 +1361,7 @@ type selection struct {
 	folders []string         // selected folders, outermost only ("" = the whole share)
 	exact   []string         // selected files not inside a selected folder
 	sizes   map[string]int64 // exact's sizes, when they're known (a pick of systems)
+	order   [][]string       // what goes first, tier by tier (app.Job.Order): a pick's systems' games, then what goes with them
 	count   int64
 	size    int64
 	label   string // what was picked, in words ("" = say it from the files and folders)
@@ -1635,7 +1636,7 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) (any, err
 	if err != nil {
 		return nil, err
 	}
-	picked := pickedLabel(sel)
+	picked, order := pickedLabel(sel), sel.order
 	if l := strings.TrimSpace(str(b["label"])); l != "" && sel.sel != nil { // what was picked, in words ("Final Fantasy VII (PlayStation)")
 		picked = string([]rune(l)[:min(120, len([]rune(l)))])
 	}
@@ -1650,7 +1651,7 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) (any, err
 		}
 	}
 	o := app.AddOptions{Name: s.jobNameFor(ss, strings.TrimSpace(str(b["name"]))),
-		FileSel: sel.sel, ExtractMode: mode, Existing: str(b["existing"]), Picked: picked, Size: sel.size}
+		FileSel: sel.sel, Order: order, ExtractMode: mode, Existing: str(b["existing"]), Picked: picked, Size: sel.size}
 	if id := str(b["library"]); id != "" { // into a library: each file where it goes on the device (library.go)
 		lib, ok := s.M.Settings.LibraryByID(id)
 		if !ok {

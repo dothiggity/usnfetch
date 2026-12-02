@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,7 +47,8 @@ type Job struct {
 	Link            string         `json:"link"`
 	Name            string         `json:"name"`
 	NameAuto        bool           `json:"name_auto"`
-	FileSel         []string       `json:"file_sel"` // share paths, "dir/" = everything under dir; nil = all
+	FileSel         []string       `json:"file_sel"`        // share paths, "dir/" = everything under dir; nil = all
+	Order           [][]string     `json:"order,omitempty"` // what goes first, tier by tier (as FileSel names files; tier): a pick's systems' games, then what goes with them
 	Password        string         `json:"-"`
 	ArchivePassword string         `json:"-"`
 	PlanOnly        bool           `json:"plan_only"`
@@ -89,13 +91,14 @@ type Job struct {
 	removeFiles bool
 	doneCount   int64
 	exact       map[string]bool
-	prefixes    map[string]bool // FileSel's folders ("dir/"), for Wants
-	pauseStop   bool            // stopped by a pause: goes back to the queue
-	holdStop    bool            // paused on its own: waits in the queue, as "paused", until resumed
-	userStop    bool            // stopped with Stop: ends "stopped", whatever paused it before or quits after
-	moved       int64           // bytes its finished tasks moved this run (setTask): its speed goes by these
-	seen        []byteSample    // what it had moved, as it's looked at while downloading (jobRate)
-	meter       *share.Meter    // fetching the share's index (before planning): how far
+	prefixes    map[string]bool   // FileSel's folders ("dir/"), for Wants
+	tiers       []map[string]bool // Order's files and folders, tier by tier (tier)
+	pauseStop   bool              // stopped by a pause: goes back to the queue
+	holdStop    bool              // paused on its own: waits in the queue, as "paused", until resumed
+	userStop    bool              // stopped with Stop: ends "stopped", whatever paused it before or quits after
+	moved       int64             // bytes its finished tasks moved this run (setTask): its speed goes by these
+	seen        []byteSample      // what it had moved, as it's looked at while downloading (jobRate)
+	meter       *share.Meter      // fetching the share's index (before planning): how far
 }
 
 // addBytes: more of the job is done (a file finished, or found already there).
@@ -239,6 +242,32 @@ func (j *Job) Wants(path string) bool {
 		}
 	}
 	return false
+}
+
+// tier: which of the job's tiers (Order) a file is in, by its path or a folder it's in;
+// len(Order) when none.
+func (j *Job) tier(path string) int {
+	if j.tiers == nil {
+		for _, l := range j.Order {
+			m := map[string]bool{}
+			for _, x := range l {
+				m[x] = true
+			}
+			j.tiers = append(j.tiers, m)
+		}
+	}
+	p := strings.ReplaceAll(path, "\\", "/")
+	for t, m := range j.tiers {
+		if m[path] || m[p] {
+			return t
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] == '/' && m[p[:i+1]] {
+				return t
+			}
+		}
+	}
+	return len(j.Order)
 }
 
 // JobView is what the API shows of a job.
@@ -541,6 +570,7 @@ type AddOptions struct {
 	Password, ArchivePassword string
 	PlanOnly                  bool
 	FileSel                   []string          // nil = the whole share
+	Order                     [][]string        // what goes first (Job.Order)
 	ExtractMode               string            // "" = the settings' default
 	Existing                  string            // "" (skip same-size files), ExistingVerify, ExistingRedownload
 	Picked                    string            // what of the share this is, for telling jobs apart (see Job.Picked)
@@ -597,6 +627,7 @@ func (m *Manager) AddJob(link string, o AddOptions) (*Job, error) {
 	if o.FileSel != nil {
 		j.FileSel = append([]string{}, o.FileSel...)
 	}
+	j.Order = o.Order
 	if o.Library != "" { // into a library: exactly the files it has a place for, as they are
 		lib, ok := m.Settings.LibraryByID(o.Library)
 		if !ok || len(o.Dest) == 0 {
@@ -1215,25 +1246,57 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		paths    []string
 		shareTop topFolder
 	)
-	err := ix.EachFile(func(f share.FileEntry) error {
-		if !f.Downloadable() {
-			return nil
-		}
-		count++
-		if listing != nil {
-			if count > filesKeep {
-				listing = nil
+	// a selection in a big share: its files found through the share's folder tree, not by
+	// reading every file (25 s at each start of a pick of a few systems of 4 million files)
+	picked := false
+	if sum, err := ix.Summary(); err == nil && j.FileSel != nil && !planOnly && sum.Files > filesKeep {
+		var folders, files []string
+		for _, p := range j.FileSel {
+			if d, ok := strings.CutSuffix(p, "/"); ok {
+				folders = append(folders, d)
 			} else {
-				listing = append(listing, FileInfo{f.Path, f.Size, f.SegCount, f.Packed()})
+				files = append(files, p)
 			}
 		}
-		shareTop.add(f.Path)
-		if !planOnly && j.Wants(f.Path) {
-			chosen = append(chosen, f)
-			paths = append(paths, f.Path)
+		sel, ok, err := ix.Selected(context.Background(), folders, files)
+		if err != nil {
+			return "failed", err.Error()
 		}
-		return nil
-	})
+		if picked = ok; ok {
+			for _, f := range sel {
+				if f.Downloadable() {
+					chosen = append(chosen, f)
+					paths = append(paths, f.Path)
+				}
+			}
+			count, listing = int(sum.Files), nil
+			if top, err := ix.TopFolder(); err == nil {
+				shareTop = topFolder{first: top, n: 1, none: top == ""}
+			}
+		}
+	}
+	var err error
+	if !picked {
+		err = ix.EachFile(func(f share.FileEntry) error {
+			if !f.Downloadable() {
+				return nil
+			}
+			count++
+			if listing != nil {
+				if count > filesKeep {
+					listing = nil
+				} else {
+					listing = append(listing, FileInfo{f.Path, f.Size, f.SegCount, f.Packed()})
+				}
+			}
+			shareTop.add(f.Path)
+			if !planOnly && j.Wants(f.Path) {
+				chosen = append(chosen, f)
+				paths = append(paths, f.Path)
+			}
+			return nil
+		})
+	}
 	if err != nil {
 		return "failed", err.Error()
 	}
@@ -1373,6 +1436,16 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	gaveUp := false // the engine stopped itself (a full disk, the provider turning it away): the rest would fail the same way
 	results := map[string]map[string]any{}
 	segN := 0
+	// a pick of systems downloads their games first, then what goes with them, then the rest
+	// (Job.Order): tier by tier, each tier's files in the share's order
+	tiers := len(j.Order) + 1
+	tierOf := map[string]int{}
+	if tiers > 1 {
+		for _, f := range chosen {
+			tierOf[f.Path] = j.tier(f.Path)
+		}
+		sort.SliceStable(chosen, func(a, b int) bool { return tierOf[chosen[a].Path] < tierOf[chosen[b].Path] })
+	}
 	var segmented, whole []share.FileEntry
 	for _, f := range chosen {
 		if f.SegCount > 0 {
@@ -1452,12 +1525,8 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		fetch = left
 	}
 	conns := accts.Connections()
-	run := newSideBySide(conns)
-	m.setTask(j, run)
-	if j.cancel.Load() {
-		run.Stop()
-	}
-	var mu sync.Mutex // bads, results, segN, gaveUp, again
+	var run *sideBySide // the files downloading side by side: one per tier
+	var mu sync.Mutex   // bads, results, segN, gaveUp, again
 	var wg sync.WaitGroup
 	one := func(f share.FileEntry, out, rel string, w int) {
 		fail := func(why string) {
@@ -1549,22 +1618,28 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		}
 		wg.Wait()
 	}
-	runAll(fetch)
-	if len(again) > 0 && !run.isStopped() && !j.cancel.Load() {
-		runAll(again)
-	}
-	m.setTask(j, nil)
-	m.SaveState()
-	var packedRes *engine.PackResult
-	if !j.cancel.Load() && !gaveUp {
-		var todo []share.FileEntry
-		for _, f := range whole {
-			if m.Store.IsDone(j.ID, f.Path) {
-				j.addBytes(f.Size)
-			} else {
-				todo = append(todo, f)
-			}
+	sideBySide := func(list []share.FileEntry) {
+		run = newSideBySide(conns)
+		m.setTask(j, run)
+		if j.cancel.Load() {
+			run.Stop()
 		}
+		runAll(list)
+		m.setTask(j, nil)
+	}
+	// small files packed several to an article: each article holding a wanted one is fetched
+	// once, with every wanted file in it
+	var packedLeft []share.FileEntry
+	for _, f := range whole {
+		if m.Store.IsDone(j.ID, f.Path) {
+			j.addBytes(f.Size)
+		} else {
+			packedLeft = append(packedLeft, f)
+		}
+	}
+	packedRan := false
+	var packedFiles, packedDone, packedMissing, packedFailed int
+	fetchPacked := func(todo []share.FileEntry) (carryOn bool) {
 		var wanted []engine.Wanted
 		for _, f := range todo {
 			if f.Pack == nil { // 0-byte file: nothing to fetch
@@ -1575,60 +1650,105 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 				wanted = append(wanted, engine.Wanted{File: f, Out: outPath(f)})
 			}
 		}
-		if len(wanted) > 0 {
-			j.mu.Lock()
-			j.filePos = [2]int{len(segmented) + 1, len(chosen)}
-			j.current = fmt.Sprintf("%d small file(s)", len(wanted))
-			j.mu.Unlock()
-			pf, err := engine.NewPackFetcher(ix, wanted, pool, jlog)
-			if err != nil {
-				return "failed", err.Error()
-			}
-			pf.MissingRetries = s.MissingRetries
-			pf.OnFile = func(fe share.FileEntry, out string) { // from every connection's goroutine
-				markDone(fe.Path)
-				saveSoon()
-			}
-			m.setTask(j, pf)
-			if j.cancel.Load() {
-				pf.Stop()
-			}
-			r := pf.Run()
-			packedRes = &r
-			m.setTask(j, nil)
-			landed := map[string]bool{}
-			for _, p := range r.Done {
-				landed[p] = true
-			}
-			for _, w := range wanted {
-				if landed[w.File.Path] {
-					j.addBytes(w.File.Size)
-				}
-			}
-			m.SaveState()
-			if r.Fatal != "" {
-				bads = append(bads, bad{fmt.Sprintf("%d small file(s)", len(wanted)-len(r.Done)), r.Fatal})
-			} else if !pf.Stopped() {
-				keys := func(mm map[string]string) []string {
-					var ks []string
-					for k := range mm {
-						ks = append(ks, k)
-					}
-					sort.Strings(ks)
-					return ks
-				}
-				for _, p := range keys(r.Missing) {
-					bads = append(bads, bad{p, r.Missing[p]})
-				}
-				for _, p := range keys(r.Failed) {
-					bads = append(bads, bad{p, r.Failed[p]})
-				}
+		if len(wanted) == 0 {
+			return true
+		}
+		j.mu.Lock()
+		j.filePos = [2]int{min(started+1, len(chosen)), len(chosen)}
+		j.current = fmt.Sprintf("%d small file(s)", len(wanted))
+		j.mu.Unlock()
+		pf, err := engine.NewPackFetcher(ix, wanted, pool, jlog)
+		if err != nil {
+			bads = append(bads, bad{fmt.Sprintf("%d small file(s)", len(wanted)), err.Error()})
+			gaveUp = true
+			return false
+		}
+		pf.MissingRetries = s.MissingRetries
+		pf.OnFile = func(fe share.FileEntry, out string) { // from every connection's goroutine
+			markDone(fe.Path)
+			saveSoon()
+		}
+		m.setTask(j, pf)
+		if j.cancel.Load() {
+			pf.Stop()
+		}
+		r := pf.Run()
+		m.setTask(j, nil)
+		packedRan = true
+		packedFiles, packedDone, packedMissing, packedFailed = packedFiles+r.Files, packedDone+len(r.Done), packedMissing+len(r.Missing), packedFailed+len(r.Failed)
+		landed := map[string]bool{}
+		for _, p := range r.Done {
+			landed[p] = true
+		}
+		for _, w := range wanted {
+			if landed[w.File.Path] {
+				j.addBytes(w.File.Size)
 			}
 		}
+		started += len(wanted)
+		m.SaveState()
+		if r.Fatal != "" {
+			bads = append(bads, bad{fmt.Sprintf("%d small file(s)", len(wanted)-len(r.Done)), r.Fatal})
+			gaveUp = true
+			return false
+		}
+		if pf.Stopped() {
+			return false
+		}
+		keys := func(mm map[string]string) []string {
+			var ks []string
+			for k := range mm {
+				ks = append(ks, k)
+			}
+			sort.Strings(ks)
+			return ks
+		}
+		for _, p := range keys(r.Missing) {
+			bads = append(bads, bad{p, r.Missing[p]})
+		}
+		for _, p := range keys(r.Failed) {
+			bads = append(bads, bad{p, r.Failed[p]})
+		}
+		return true
 	}
+	for t := 0; t < tiers && !j.cancel.Load() && !gaveUp; t++ {
+		var list []share.FileEntry
+		for _, f := range fetch {
+			if tierOf[f.Path] == t {
+				list = append(list, f)
+			}
+		}
+		sideBySide(list)
+		if j.cancel.Load() || gaveUp {
+			break
+		}
+		// this tier's packed files, and a later tier's in the same articles
+		packs := map[int64]bool{}
+		for _, f := range packedLeft {
+			if tierOf[f.Path] == t && f.Pack != nil {
+				packs[*f.Pack] = true
+			}
+		}
+		var todo, left []share.FileEntry
+		for _, f := range packedLeft {
+			if tierOf[f.Path] == t || f.Pack != nil && packs[*f.Pack] {
+				todo = append(todo, f)
+			} else {
+				left = append(left, f)
+			}
+		}
+		packedLeft = left
+		if len(todo) > 0 && !fetchPacked(todo) {
+			break
+		}
+	}
+	if len(again) > 0 && !j.cancel.Load() && !gaveUp {
+		sideBySide(again)
+	}
+	m.SaveState()
 	res := map[string]any{"files": results, "segmented_files": segN}
-	if packedRes != nil {
-		res["packed"] = map[string]any{"files": packedRes.Files, "done": len(packedRes.Done), "missing": len(packedRes.Missing), "failed": len(packedRes.Failed)}
+	if packedRan {
+		res["packed"] = map[string]any{"files": packedFiles, "done": packedDone, "missing": packedMissing, "failed": packedFailed}
 	}
 	j.mu.Lock()
 	j.Result = res

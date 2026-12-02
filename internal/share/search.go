@@ -73,6 +73,7 @@ func (ix *Index) dirs() (*dirCache, error) {
 // under: the dids at or below each of the folder paths ("" = everything), as a mask.
 func (dc *dirCache) under(paths []string) []bool {
 	mask := make([]bool, len(dc.paths))
+	set := map[string]bool{}
 	for _, p := range paths {
 		p = normDir(p)
 		if p == "" {
@@ -81,11 +82,24 @@ func (dc *dirCache) under(paths []string) []bool {
 			}
 			return mask
 		}
-		pre := p + "/"
-		for did, dp := range dc.paths {
-			if dp == p || strings.HasPrefix(dp, pre) {
+		set[p] = true
+	}
+	if len(set) == 0 {
+		return mask
+	}
+	// each folder, and the folders it's in, looked up (a pick of systems names thousands of
+	// folders: each against every folder of the share took 20 s)
+	for did, dp := range dc.paths {
+		for q := dp; q != ""; {
+			if set[q] {
 				mask[did] = true
+				break
 			}
+			i := strings.LastIndexByte(q, '/')
+			if i < 0 {
+				break
+			}
+			q = q[:i]
 		}
 	}
 	return mask

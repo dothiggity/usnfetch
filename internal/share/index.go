@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -656,6 +657,98 @@ func (ix *Index) Files() ([]FileEntry, error) {
 	}
 	ix.files = out
 	return out, rows.Err()
+}
+
+// Selected: the files at or below the given folders and the given files (paths as the share
+// or its folder tree names them), in fid order as EachFile hands them out, found through the
+// folder tree; ok is false when the index has none (then EachFile it is). A download of a few
+// systems read every file of a build of millions to find its own (25 s at each start).
+func (ix *Index) Selected(ctx context.Context, folders, files []string) (out []FileEntry, ok bool, err error) {
+	if !ix.hasTree() {
+		return nil, false, nil
+	}
+	fids := map[int64]bool{}
+	if len(folders) > 0 {
+		var mu sync.Mutex
+		err := ix.FilesUnder(ctx, folders, func(t TreeFile) bool {
+			mu.Lock()
+			fids[t.FID] = true
+			mu.Unlock()
+			return true
+		})
+		if err != nil {
+			return nil, true, err
+		}
+	}
+	byDir := map[string]map[string]bool{} // the files, folder by folder (a pick names every file of the folders it takes some of)
+	for _, p := range files {
+		norm := normDir(p)
+		dir, name := "", norm
+		if i := strings.LastIndex(norm, "/"); i >= 0 {
+			dir, name = norm[:i], norm[i+1:]
+		}
+		if byDir[dir] == nil {
+			byDir[dir] = map[string]bool{}
+		}
+		byDir[dir][name] = true
+	}
+	for dir, names := range byDir {
+		var did int64
+		if err := ix.db.QueryRowContext(ctx, "SELECT did FROM dirs WHERE path = ?", dir).Scan(&did); err == sql.ErrNoRows {
+			continue
+		} else if err != nil {
+			return nil, true, err
+		}
+		rows, err := ix.db.QueryContext(ctx, "SELECT name, fid FROM dir_files WHERE did = ?", did)
+		if err != nil {
+			return nil, true, err
+		}
+		for rows.Next() {
+			var name string
+			var fid int64
+			if err := rows.Scan(&name, &fid); err != nil {
+				rows.Close()
+				return nil, true, err
+			}
+			if names[name] {
+				fids[fid] = true
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, true, err
+		}
+	}
+	ids := make([]int64, 0, len(fids))
+	for id := range fids {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out = make([]FileEntry, 0, len(ids))
+	for i := 0; i < len(ids); i += 500 {
+		part := ids[i:min(i+500, len(ids))]
+		args := make([]any, len(part))
+		for k, id := range part {
+			args[k] = id
+		}
+		rows, err := ix.db.QueryContext(ctx, "SELECT "+fileCols+" FROM files WHERE fid IN ("+strings.TrimSuffix(strings.Repeat("?,", len(part)), ",")+") ORDER BY fid", args...)
+		if err != nil {
+			return nil, true, err
+		}
+		for rows.Next() {
+			f, err := scanFile(rows)
+			if err != nil {
+				rows.Close()
+				return nil, true, err
+			}
+			out = append(out, f)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, true, err
+		}
+	}
+	return out, true, nil
 }
 
 // File by fid / path.

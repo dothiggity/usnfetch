@@ -1,6 +1,7 @@
 package share
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -306,4 +307,34 @@ func TestPartsBatocera(t *testing.T) {
 	checkParts(t, pt, Batocera, "userdata", "", `
 userdata/roms/n64: userdata/roms/n64, userdata/saves/n64, userdata/decorations/frame/systems/n64.png
 userdata/roms/psx: userdata/roms/psx, userdata/saves/psx, userdata/decorations/frame/systems/psx.png`)
+}
+
+// Selected: the files at or below some folders and some files by name, the same (in the same
+// order) as every file looked through one by one; a folder named like the start of another
+// ("Games" and "Games2") isn't in it.
+func TestSelected(t *testing.T) {
+	ix := testBuild(t, map[string]int64{
+		"B/Games/a.zip": 0, "B/Games/sub/b.zip": 0, "B/Games2/c.zip": 0, "B/Art/a.png": 0, "B/Art/b.png": 0,
+		"B/Art/deep/c.png": 0, "B/top.txt": 0, "Other/x.bin": 0,
+	})
+	folders, files := []string{"B/Games", "B/Art/deep"}, []string{"B/Art/b.png", "B/top.txt", "B/none.txt"}
+	got, ok, err := ix.Selected(context.Background(), folders, files)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	var names []string
+	for _, f := range got {
+		names = append(names, f.Path)
+	}
+	var want []string
+	_ = ix.EachFile(func(f FileEntry) error {
+		p := f.Path
+		if strings.HasPrefix(p, "B/Games/") || strings.HasPrefix(p, "B/Art/deep/") || p == "B/Art/b.png" || p == "B/top.txt" {
+			want = append(want, p)
+		}
+		return nil
+	})
+	if strings.Join(names, " ") != strings.Join(want, " ") || len(want) != 5 {
+		t.Errorf("selected %v, want %v", names, want)
+	}
 }
