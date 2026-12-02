@@ -93,7 +93,7 @@ func localPath(r app.OutputRoot, sharePath string) string {
 var localRank = map[string]int{"": 0, "differs": 1, "partial": 2, "ok": 3}
 
 // fileState: "ok" (in place), "partial" (a download of it is under way or stopped),
-// "differs" (a file of that name but another size), "" (not there).
+// "differs" (a file of that name but another size: changed since, a download keeps it), "" (not there).
 func fileState(ls listings, roots []app.OutputRoot, sharePath string, size int64) string {
 	best := ""
 	for _, r := range roots {
@@ -159,19 +159,23 @@ func (s *Server) shareOnDisk(w http.ResponseWriter, r *http.Request) (any, error
 	name, _, top := s.destination(ss, ix, strings.TrimSpace(str(b["name"])))
 	roots := []app.OutputRoot{{Dir: app.JobOutDir(s.M.Settings, name), Strip: top}}
 	ls := listings{}
-	var files, partial int64
+	var files, partial, changed int64
 	var bytes int64
 	count := func(p string, size int64) {
 		switch fileState(ls, roots, p, size) {
 		case "ok":
 			files++
 			bytes += size
+		case "differs": // changed since it was downloaded: a download keeps it as it is (unless it checks)
+			files++
+			changed++
+			bytes += size
 		case "partial":
 			partial++
 		}
 	}
 	if _, err := os.Stat(roots[0].Dir); err != nil { // nothing to look at when the folder does not exist
-		return map[string]any{"counted": true, "files": 0, "bytes": 0, "partial": 0, "of": sel.count, "dir": roots[0].Dir}, nil
+		return map[string]any{"counted": true, "files": 0, "bytes": 0, "partial": 0, "changed": 0, "of": sel.count, "dir": roots[0].Dir}, nil
 	}
 	if len(sel.folders) > 0 {
 		err := ix.FilesUnder(r.Context(), sel.folders, func(t share.TreeFile) bool {
@@ -193,5 +197,5 @@ func (s *Server) shareOnDisk(w http.ResponseWriter, r *http.Request) (any, error
 			count(fe.Path, fe.Size)
 		}
 	}
-	return map[string]any{"counted": true, "files": files, "bytes": bytes, "partial": partial, "of": sel.count, "dir": roots[0].Dir}, nil
+	return map[string]any{"counted": true, "files": files, "bytes": bytes, "partial": partial, "changed": changed, "of": sel.count, "dir": roots[0].Dir}, nil
 }

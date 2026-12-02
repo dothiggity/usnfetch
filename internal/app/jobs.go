@@ -572,7 +572,7 @@ type AddOptions struct {
 	FileSel                   []string          // nil = the whole share
 	Order                     [][]string        // what goes first (Job.Order)
 	ExtractMode               string            // "" = the settings' default
-	Existing                  string            // "" (skip same-size files), ExistingVerify, ExistingRedownload
+	Existing                  string            // "" (skip what's there), ExistingVerify, ExistingRedownload
 	Picked                    string            // what of the share this is, for telling jobs apart (see Job.Picked)
 	Size                      int64             // the planned size, shown while it waits (0 = not known yet)
 	Library                   string            // into this library (see Job.Library), with Dest
@@ -1379,12 +1379,16 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	// files already in place (an earlier download, a copy): checked, then counted as done
 	existing := map[string]bool{}
 	if j.Existing != ExistingRedownload {
-		n, bytes, err := m.skipExisting(j, chosen, outPath, j.Existing == ExistingVerify, existing)
+		n, changed, bytes, err := m.skipExisting(j, chosen, outPath, j.Existing == ExistingVerify, existing)
 		if err != nil {
 			return "stopped", "stopped while checking files already on disk"
 		}
 		if n > 0 {
-			m.Log(fmt.Sprintf("%s: %d file(s), %.2f GB already on disk, not downloaded again", j.Label(), n, float64(bytes)/1e9))
+			kept := ""
+			if changed > 0 {
+				kept = fmt.Sprintf(" (%d changed since they were downloaded: kept as they are)", changed)
+			}
+			m.Log(fmt.Sprintf("%s: %d file(s), %.2f GB already on disk, not downloaded again%s", j.Label(), n, float64(bytes)/1e9, kept))
 		}
 	}
 	// outputs are sparse, so a full disk would otherwise only show up mid-download. With Keep
@@ -1833,14 +1837,14 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 
 // Handling of files already at a job's output path.
 const (
-	ExistingSkip       = "skip"       // same size, no checkpoint beside it: counted as done (the default)
+	ExistingSkip       = "skip"       // no checkpoint beside it: counted as done, whatever its size (the default; changed since, it's kept)
 	ExistingVerify     = "verify"     // ... and the SHA-256 must match the share's
 	ExistingRedownload = "redownload" // download everything again
 )
 
 // skipExisting marks as done the chosen files already complete at their output path
 // (one directory listing per folder; verify also hashes them). existing gets their paths.
-func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(share.FileEntry) string, verify bool, existing map[string]bool) (int, int64, error) {
+func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(share.FileEntry) string, verify bool, existing map[string]bool) (n, changed int, bytes int64, err error) {
 	byDir := map[string][]int{}
 	var dirs []string
 	for i, f := range chosen {
@@ -1854,14 +1858,13 @@ func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(sh
 		byDir[d] = append(byDir[d], i)
 	}
 	var paths []string
-	var bytes int64
 	checked, total := 0, 0
 	for _, d := range dirs {
 		total += len(byDir[d])
 	}
 	for _, d := range dirs {
 		if j.cancel.Load() {
-			return 0, 0, errors.New("stopped")
+			return 0, 0, 0, errors.New("stopped")
 		}
 		ents, err := os.ReadDir(d)
 		checked += len(byDir[d])
@@ -1880,13 +1883,21 @@ func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(sh
 			f := chosen[i]
 			name := strings.ToLower(filepath.Base(outPath(f)))
 			sz, ok := sizes[name]
-			if !ok || sz != f.Size {
+			if !ok {
 				continue
 			}
-			if _, partial := sizes[name+".usnfetch"]; partial {
+			if _, partial := sizes[name+".usnfetch"]; partial { // still downloading: it carries on
 				continue
 			}
-			if verify && f.SHA256 != "" {
+			// a file without a checkpoint beside it was finished (usnfetch writes them whole or
+			// with one); one of another size has been changed since, by the front-end (its game
+			// list) or by hand (settings): it's kept as it is, unless the job checks them
+			if sz != f.Size {
+				if verify {
+					continue
+				}
+				changed++
+			} else if verify && f.SHA256 != "" {
 				j.mu.Lock()
 				j.current = "verifying " + filepath.Base(outPath(f))
 				j.mu.Unlock()
@@ -1894,7 +1905,7 @@ func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(sh
 					continue
 				}
 				if j.cancel.Load() {
-					return 0, 0, errors.New("stopped")
+					return 0, 0, 0, errors.New("stopped")
 				}
 			}
 			paths = append(paths, f.Path)
@@ -1910,14 +1921,14 @@ func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(sh
 	if len(paths) > 0 {
 		added, err := m.Store.MarkDoneMany(j.ID, paths)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		j.mu.Lock()
 		j.doneCount += added
 		j.current = ""
 		j.mu.Unlock()
 	}
-	return len(paths), bytes, nil
+	return len(paths), changed, bytes, nil
 }
 
 func fileSHA256(p string) (string, error) {

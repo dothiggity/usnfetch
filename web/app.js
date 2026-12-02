@@ -746,8 +746,8 @@ async function reviewShares(src, done) {
             ["sets", "RAR and multi-part sets only", "Single .zip and .7z files stay zipped, so ROM, BIOS and asset packs keep working."],
             ["all", "Everything", "Also unpack every single .zip and .7z."]], (v) => { mode = v; showOpt(); })),
         anyThere ? h("div", {}, h("div", { class: "k2" }, "Files already there", h("span", { class: "muted" }, " · some of these folders exist in your download folder")),
-          choice("xexist", existing, [["skip", "Skip them", "A file with the same name and size counts as done."],
-            ["verify", "Check them first", "Compare each one's SHA-256 with the share and download only what differs."],
+          choice("xexist", existing, [["skip", "Skip them", "A file that's there counts as done. One that's changed since (a game list the front-end rewrote, settings you edited) is kept as it is."],
+            ["verify", "Check them first", "Compare each one's SHA-256 with the share and download only what differs: a changed one is replaced."],
             ["redownload", "Download everything again", "Overwrite what is there."]], (v) => { existing = v; showOpt(); })) : null)),
   ], actions: !ok.length ? [{ label: "Close" }] : [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : ok.length === 1 ? "Queue download" : `Queue ${ok.length} downloads`, kind: "primary", run: async () => {
     const body = { extract: mode, existing };
@@ -1384,8 +1384,8 @@ async function reviewDownload(s, sel, done, more = {}) {
   let existing = "skip";
   const haveLine = h("span", { class: "muted" }, " · checking…");
   const haveChoices = h("div", { class: "choices hidden" }, [
-    ["skip", "Skip them", "A file with the same name and size counts as done."],
-    ["verify", "Check them first", "Compare each one's SHA-256 with the share and download only what differs. Repairs a damaged copy, but reads every file."],
+    ["skip", "Skip them", "A file that's there counts as done. One that's changed since (a game list the front-end rewrote, settings you edited) is kept as it is."],
+    ["verify", "Check them first", "Compare each one's SHA-256 with the share and download only what differs: a changed or damaged copy is replaced. Reads every file."],
     ["redownload", "Download everything again", "Overwrite what is there."],
   ].map(([v, label, help]) => h("label", { class: "choice" },
     h("input", { type: "radio", name: "xexist", value: v, checked: v === existing, onchange: () => { existing = v; } }),
@@ -1426,6 +1426,7 @@ async function reviewDownload(s, sel, done, more = {}) {
     haveChoices.classList.toggle("hidden", !any);
     haveLine.textContent = !any ? " · none of these files are there yet"
       : ` · ${r.files.toLocaleString()} of ${r.of.toLocaleString()} file${r.of === 1 ? "" : "s"} (${fmtBytes(r.bytes)}) already there` +
+        (r.changed ? `, ${r.changed.toLocaleString()} changed since (kept as they are unless checked)` : "") +
         (r.partial ? `, ${r.partial.toLocaleString()} partly downloaded (those carry on)` : "") + ` · about ${fmtBytes(Math.max(0, plan.size - r.bytes))} left to download`;
     showQueue();
   }
@@ -2064,7 +2065,7 @@ async function renderShare(s, path) {
   function localChip(f) {
     if (f.local === "ok") return h("span", { class: "chip ok", title: "Already in your download folder" }, icon("check"), "on disk");
     if (f.local === "partial") return h("span", { class: "chip warn", title: "A download of this file is under way or was stopped part-way" }, "partial");
-    if (f.local === "differs") return h("span", { class: "chip bad", title: "Your download folder has a file of this name but another size" }, "differs");
+    if (f.local === "differs") return h("span", { class: "chip plain", title: "Your download folder has this file, changed since it was downloaded (a game list the front-end rewrote, settings you edited). A download keeps it as it is, unless you choose Check them first." }, "changed");
     return null;
   }
   // a game of several files (discs, tracks, regions) in a Games search: one row, one box for all
