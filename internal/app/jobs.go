@@ -1528,7 +1528,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	var run *sideBySide // the files downloading side by side: one per tier
 	var mu sync.Mutex   // bads, results, segN, gaveUp, again
 	var wg sync.WaitGroup
-	one := func(f share.FileEntry, out, rel string, w int) {
+	one := func(f share.FileEntry, out, rel string, w int, release func()) {
 		fail := func(why string) {
 			mu.Lock()
 			bads = append(bads, bad{rel, why})
@@ -1544,7 +1544,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			fail(err.Error())
 			return
 		}
-		eng.MissingRetries, eng.Verify, eng.MaxConns, eng.Tap = s.MissingRetries, s.Verify, w, run.stats
+		eng.MissingRetries, eng.Verify, eng.MaxConns, eng.Tap, eng.Fetched = s.MissingRetries, s.Verify, w, run.stats, release
 		run.add(eng)
 		res := eng.Run()
 		run.remove(eng)
@@ -1609,11 +1609,12 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			j.filePos = [2]int{min(started, len(chosen)), len(chosen)} // (a copy downloaded after all counts twice)
 			j.current = rel
 			j.mu.Unlock()
+			release := sync.OnceFunc(func() { run.give(w) }) // when its segments are in: before the file is checked
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				defer run.give(w)
-				one(f, out, rel, w)
+				defer release()
+				one(f, out, rel, w, release)
 			}()
 		}
 		wg.Wait()

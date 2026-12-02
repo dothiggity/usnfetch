@@ -82,3 +82,37 @@ func TestPoolReapsIdle(t *testing.T) {
 	}
 	t.Error("an idle connection kept its place past IdleMax")
 }
+
+// Idle connections take turns: the one idle longest goes out first (the one put back last is
+// often the slowest of a file's, and would otherwise take every small file after it).
+func TestPoolTakesTurns(t *testing.T) {
+	a := fakeNews(t, map[string]bool{})
+	a.Connections = 3
+	accts, err := NewAccountSet([]*nntp.Account{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPool(accts)
+	defer p.Close()
+	var cs []*nntp.Conn
+	for i := 0; i < 3; i++ {
+		c, err := p.Get(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs = append(cs, c)
+	}
+	for _, c := range cs {
+		p.Put(c)
+		time.Sleep(time.Millisecond)
+	}
+	for i, want := range cs {
+		c, err := p.Get(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c != want {
+			t.Errorf("get %d: not the connection idle longest", i)
+		}
+	}
+}

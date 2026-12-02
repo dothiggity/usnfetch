@@ -292,6 +292,7 @@ type Engine struct {
 	ProgressEvery  time.Duration
 	MaxConns       int    // at most this many connections at once (0: as many as the accounts allow)
 	Tap            *Stats // several files at once: what this one brings in counts there too
+	Fetched        func() // called once its segments are all fetched (or it gave up), before the file is checked: its connections are free then
 	bitmap         *Bitmap
 	aead           cipher.AEAD
 	stop           chan struct{}
@@ -607,6 +608,9 @@ func (e *Engine) Run() Result {
 		e.queue.put(idxs...)
 		e.runWorkers(f, min(8, len(idxs)), st)
 		_ = e.bitmap.FlushAfter(f.Sync)
+	}
+	if e.Fetched != nil { // reading a big file back for its SHA-256 takes a minute: the connections can go to the next files meanwhile
+		e.Fetched()
 	}
 	res.Done = e.bitmap.Done()
 	res.Missing = uniq(e.missing)
