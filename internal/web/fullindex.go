@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"usnfetch/internal/engine"
@@ -40,10 +42,22 @@ func (s *Server) fetchFull(ss *session) {
 		ss.mu.Unlock()
 		return
 	}
-	ss.Fetching, ss.FetchErr = true, ""
+	// stop: closed by Stop on the share page, or when the share is closed
+	stop := make(chan struct{})
+	var once sync.Once
+	halt := func() { once.Do(func() { close(stop) }) }
+	ss.Fetching, ss.FetchErr, ss.stopFet = true, "", halt
 	password := ss.password
 	ss.mu.Unlock()
 	go func() {
+		select {
+		case <-ss.gone():
+			halt()
+		case <-stop:
+		}
+	}()
+	go func() {
+		defer halt() // the fetch is over: lets the watcher above go
 		done := func(msg string) {
 			ss.mu.Lock()
 			ss.Fetching, ss.FetchErr = false, msg
@@ -58,8 +72,13 @@ func (s *Server) fetchFull(ss *session) {
 			done(err.Error())
 			return
 		}
-		ix, err := share.LoadShare(ss.Link, share.LoadOpts{Accounts: accts.All(), Password: password, IndexDir: s.M.IndexDir(), Log: ss.log, Meter: ss.measure(), Stop: ss.gone()})
+		ix, err := share.LoadShare(ss.Link, share.LoadOpts{Accounts: accts.All(), Password: password, IndexDir: s.M.IndexDir(), Log: ss.log, Meter: ss.measure(), Stop: stop})
 		ss.measured()
+		if errors.Is(err, share.ErrStopped) {
+			ss.log("stopped fetching the rest of the index")
+			done("")
+			return
+		}
 		if err == nil {
 			err = ix.EnsureTree(ss.log)
 			if err != nil {

@@ -567,10 +567,13 @@ async function prepareShare(body, title) {
     const th = thinking();
     th.update(s0);
     const finish = (v) => { if (done) return; done = true; clearInterval(t); close(); resolve(v); };
-    const close = modal({ title: "Getting it ready", body: [h("div", { class: "muted" }, "Opening ", h("b", {}, title || s0.title || "the share"), "."), th],
-      actions: [{ label: "Cancel" }], onclose: () => finish(null) });
+    // Stop gives up its index download (closes the share); Close leaves it opening in the background
+    const close = modal({ title: "Getting it ready", body: [h("div", { class: "muted" }, "Opening ", h("b", {}, title || s0.title || "the share"), "."), th,
+      h("div", { class: "faint small" }, "It carries on if you close this.")],
+      actions: [{ label: "Stop", run: () => api(`/shares/${s0.id}/close`, { body: {} }).catch(() => {}) }, { label: "Close", kind: "primary" }], onclose: () => finish(null) });
     t = setInterval(async () => {
-      let s; try { s = await api("/shares/" + s0.id); } catch (e) { fail(e); finish(null); return; }
+      let s; try { s = await api("/shares/" + s0.id); } catch (e) { if (!done) fail(e); finish(null); return; }
+      if (done) return;
       th.update(s);
       if (s.state === "loading") return;
       if (s.state === "ready") return finish(s);
@@ -1078,10 +1081,13 @@ async function ensureFull(s, title) {
     const finish = (v) => { if (done) return; done = true; clearInterval(t); close(); resolve(v); };
     const th = thinking();
     th.update(s);
+    // Stop gives that fetch up; Close leaves it fetching in the background (no download then)
     const close = modal({ title: "One moment", body: [h("div", { class: "muted" }, "Only the file list of ", h("b", {}, title),
-      " was saved, so the rest of its index comes first. The download starts by itself."), th], actions: [{ label: "Cancel" }], onclose: () => finish(null) });
+      " was saved, so the rest of its index comes first. The download starts by itself."), th],
+      actions: [{ label: "Stop", run: () => api(`/shares/${s.id}/fetch/stop`, { body: {} }).catch(() => {}) }, { label: "Close", kind: "primary" }], onclose: () => finish(null) });
     t = setInterval(async () => {
-      let x; try { x = await api("/shares/" + s.id); } catch (e) { fail(e); finish(null); return; }
+      let x; try { x = await api("/shares/" + s.id); } catch (e) { if (!done) fail(e); finish(null); return; }
+      if (done) return;
       th.update(x);
       if (x.fetching) return;
       finish(x.list_only ? null : x);
@@ -1660,21 +1666,33 @@ async function pageShare(parts) {
   if (s.state !== "ready") {
     const th = thinking();
     const head = h("h2", {}, s.title || "Opening the share");
-    const box = h("div", { class: "panel" }, h("div", { class: "head" }, head), h("div", { class: "body" }, th));
+    // Stop: closing the share gives up its index download (the part fetched isn't kept)
+    let stopped = false;
+    const stopBtn = h("button", { class: "btn sm", title: "Stop downloading its index. Opening it again starts from the beginning.", onclick: async () => {
+      stopped = true; stopBtn.disabled = true;
+      await api(`/shares/${sid}/close`, { body: {} }).catch(() => {});
+      page.stop.forEach((f) => f()); page.stop = [];
+      setTitle(s.title || "Share", "Catalog", "#/catalog");
+      view.replaceChildren(h("div", { class: "note" }, "Stopped. What it had fetched of the index isn't kept, so opening it again starts from the beginning."),
+        h("p", { class: "row-btns" }, h("button", { class: "btn", onclick: () => openShare(store.get("link." + sid, null) ? { link: store.get("link." + sid) } : { catalog_id: sid }).then(route).catch(fail) }, icon("refresh"), "Open it again"),
+          h("a", { class: "btn ghost", href: "#/catalog" }, "Back to the catalog")));
+    } }, icon("x"), "Stop");
+    const box = h("div", { class: "panel" }, h("div", { class: "head" }, head), h("div", { class: "body" }, th, h("p", { class: "row-btns" }, stopBtn)));
     th.update(s);
     view.replaceChildren(box);
     const mine = page;   // a tick that comes back after another page took over leaves that page alone
     await new Promise((resolve) => {
       every(900, async () => {
-        if (page !== mine) return;
+        if (page !== mine || stopped) return;
         try { s = await api("/shares/" + sid); }
         catch (e) {
+          if (stopped) return;
           if (e.code !== "not_open") { fail(e); return; }
           try { const link = store.get("link." + sid, null); s = await api("/shares/open", { body: link ? { link } : { catalog_id: sid } }); }   // server restarted: start again
           catch (e2) { fail(e2); }
           return;
         }
-        if (page !== mine) return;
+        if (page !== mine || stopped) return;
         th.update(s);
         if (s.title) head.textContent = s.title;
         if (s.state !== "loading") { page.stop.forEach((f) => f()); page.stop = []; resolve(); }
@@ -1822,7 +1840,11 @@ async function renderShare(s, path) {
       : ck && ck.verdict ? h("span", { title: ck.checked_at ? `${ck.sampled} articles sampled · ${ago(ck.checked_at)}` : "" }, healthChip(ck))
       : h("span", { class: "faint" }, "availability not checked");
     const fact = (k, v, sub) => h("div", { class: "card" }, h("div", { class: "k" }, k), h("div", { class: "v" }, v), sub ? h("div", { class: "s" }, sub) : null);
-    const listNote = s.fetching ? h("div", { class: "note" }, h("span", { class: "spin" }), " Fetching the rest of this share's index (what previews, box art and checks need). Browsing works meanwhile; big shares take a minute or two.")
+    const listNote = s.fetching ? h("div", { class: "note" }, h("span", { class: "spin" }), " Fetching the rest of this share's index (what previews, box art and checks need). Browsing works meanwhile; big shares take a minute or two. ",
+        h("button", { class: "btn sm", title: "Stop fetching it. What it had fetched isn't kept.", onclick: async (ev) => {
+          ev.currentTarget.disabled = true;
+          try { s = await api(`/shares/${sid}/fetch/stop`, { body: {} }); } catch (e) { fail(e); }
+        } }, icon("x"), "Stop"))
       : s.list_only ? h("div", { class: "note" + (s.fetch_error ? " bad" : "") },
         s.fetch_error ? `Couldn't fetch the rest of the index: ${s.fetch_error}. ` : "Opened from the saved file list, so browsing is instant. Previews, box art you haven't seen yet and checks need the rest of the index. ",
         h("button", { class: "btn sm", onclick: fetchNow }, icon("download"), s.fetch_error ? "Try again" : "Fetch it now"))

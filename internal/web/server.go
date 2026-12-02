@@ -85,6 +85,7 @@ type session struct {
 	Checking bool
 	Fetching bool   // fetching the full index (the share was opened from its saved file list)
 	FetchErr string // why the last fetch of the full index failed
+	stopFet  func() // gives that fetch up (Stop on the share page); safe to call more than once
 	LastUsed time.Time
 	art      map[string]*artIndex // gallery artwork per game folder kind (gallery.go)
 	password string               // the share password it was opened with (to fetch the full index later)
@@ -202,6 +203,10 @@ type handler func(w http.ResponseWriter, r *http.Request) (any, error)
 func (s *Server) api(pattern string, h handler) {
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		v, err := h(w, r)
+		// a body the handler had no use for is read now: when the client asked for the
+		// connection to close (scripts do, browsers don't), Go closes it with the body unread,
+		// and a socket closed with unread data is reset, the reply lost on its way
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64<<10))
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -938,6 +943,23 @@ func (s *Server) routes() {
 			return nil, err
 		}
 		s.fetchFull(ss)
+		return s.shareJSON(ss), nil
+	})
+	// gives up fetching the rest of the index; what was fetched so far isn't kept
+	s.api("POST /api/shares/{sid}/fetch/stop", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		ss, err := s.session(r.PathValue("sid"))
+		if err != nil {
+			return nil, err
+		}
+		ss.mu.Lock()
+		halt := ss.stopFet
+		if !ss.Fetching {
+			halt = nil
+		}
+		ss.mu.Unlock()
+		if halt != nil {
+			halt()
+		}
 		return s.shareJSON(ss), nil
 	})
 	s.api("POST /api/shares/{sid}/download", s.shareDownload)
