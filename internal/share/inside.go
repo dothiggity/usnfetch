@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"path"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -520,6 +522,12 @@ func (ix *Index) hyperSpinSystems() ([]subdir, int64, error) {
 // systems, the build's is the one holding the most files. A HyperSpin build's systems are
 // the folders its Databases folder names (hyperSpinSystems).
 func (ix *Index) Inside() ([]System, error) {
+	ix.insideMu.Lock()
+	sys := ix.inside
+	ix.insideMu.Unlock()
+	if sys != nil { // worked out already (opening the share; Pick systems after it)
+		return append([]System{}, sys...), nil
+	}
 	sys, _, err := ix.Games()
 	return sys, err
 }
@@ -565,23 +573,43 @@ func (ix *Index) Games() ([]System, []Game, error) {
 	if systems == nil {
 		return nil, nil, nil
 	}
-	var out []System
-	var games []Game
-	for _, d := range systems {
+	// each system's games, several at once (reading its files is one at a time, through the
+	// index's one connection; telling games apart by their names is work for every core)
+	type found struct {
+		sys   System
+		games []Game
+		err   error
+	}
+	each := make([]found, len(systems))
+	var wg sync.WaitGroup
+	turn := make(chan struct{}, runtime.GOMAXPROCS(0))
+	for i, d := range systems {
 		if mediaDir[strings.ToLower(d.name)] || strings.EqualFold(d.name, "bios") {
 			continue
 		}
-		name := SystemName(d.name)
-		if d.alias != "" {
-			name = SystemName(d.alias)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			turn <- struct{}{}
+			defer func() { <-turn }()
+			name := SystemName(d.name)
+			if d.alias != "" {
+				name = SystemName(d.alias)
+			}
+			g, err := ix.gamesAt(name, d.path, d.did)
+			each[i] = found{System{Name: name, Folder: d.path, Games: int64(len(g)), Home: d.home, Alias: d.alias}, g, err}
+		}()
+	}
+	wg.Wait()
+	var out []System
+	var games []Game
+	for _, f := range each {
+		if f.err != nil {
+			return nil, nil, f.err
 		}
-		g, err := ix.gamesAt(name, d.path, d.did)
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(g) > 0 {
-			out = append(out, System{Name: name, Folder: d.path, Games: int64(len(g)), Home: d.home, Alias: d.alias})
-			games = append(games, g...)
+		if len(f.games) > 0 {
+			out = append(out, f.sys)
+			games = append(games, f.games...)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -590,6 +618,9 @@ func (ix *Index) Games() ([]System, []Game, error) {
 		}
 		return out[i].Name < out[j].Name
 	})
+	ix.insideMu.Lock()
+	ix.inside = append([]System{}, out...)
+	ix.insideMu.Unlock()
 	return out, games, nil
 }
 

@@ -557,6 +557,7 @@ func (s *Server) loadShare(ss *session, password string) {
 		return
 	}
 	ss.log(fmt.Sprintf("ready: %s files, %.2f GB", commas(sum.Files), float64(sum.Size)/1e9))
+	s.warmParts(ix, info) // Pick systems, ready by the time it's asked for
 	if autoCheck {
 		ss.log("checking availability: a sample of its articles")
 		go s.runCheck(ss, ix, 64)

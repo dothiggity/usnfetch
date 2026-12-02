@@ -108,6 +108,9 @@ func (s *Server) fetchFull(ss *session) {
 		}
 		done("")
 		ss.log("ready: downloads, previews and checks work now")
+		if info := s.M.Store.ShareInfo(ss.Link); info != nil {
+			s.warmParts(ix, info) // with the settings readable now
+		}
 		if info := s.M.Store.ShareInfo(ss.Link); info != nil && needsCheck(info) {
 			ss.mu.Lock()
 			start := !ss.Checking

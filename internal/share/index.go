@@ -435,6 +435,8 @@ type Index struct {
 	tree        atomic.Bool // the folder tree is built (seen once: it never goes away)
 	partsMu     sync.Mutex
 	parts       *Parts // SystemParts, worked out once (parts.go)
+	insideMu    sync.Mutex
+	inside      []System // Games' systems, once worked out (Inside)
 	partsDone   bool
 }
 

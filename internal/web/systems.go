@@ -62,6 +62,25 @@ func (s *Server) systemRoutes() {
 	})
 }
 
+// warmParts starts working out Pick systems' cut of a build as it opens, in the background, so
+// the dialog finds it ready: seconds on a big build (its systems and their games, what goes
+// with each, the front-end's settings read from Usenet). A dialog opened before it's done
+// waits for it, not for a second go. Only with the full index (the settings can't be read
+// from a file list) and only for a build with systems to pick from.
+func (s *Server) warmParts(ix *share.Index, info map[string]any) {
+	n := 0
+	switch v := info["inside"].(type) {
+	case []share.System:
+		n = len(v)
+	case []any:
+		n = len(v)
+	}
+	if !ix.HasPool || n < 2 {
+		return
+	}
+	go func() { _, _ = ix.SystemParts(s.shareReader(ix)) }()
+}
+
 // shareReader reads the build's front-end settings for share.SystemParts (none without the
 // share's full index: they'd need it downloaded first).
 func (s *Server) shareReader(ix *share.Index) share.ReadFile {
