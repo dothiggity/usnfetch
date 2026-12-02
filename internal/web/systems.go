@@ -67,10 +67,11 @@ func (s *Server) shareReader(ix *share.Index) share.ReadFile {
 }
 
 // pickSystems: the selection of a build's picked systems (system folders), emulators
-// (emulator folders) and big folders that go with no system (extras; all of them when
-// allExtras): everything but what goes with the others. The folders holding what's left
-// out are taken file by file and folder by folder; the rest whole.
-func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extras []string, allExtras bool) (*selection, error) {
+// (emulator folders) and big folders that go with no system (extras): everything but what
+// goes with the others. Nothing comes that wasn't named, but what goes with no system and
+// isn't big (the front-end itself, its BIOS files and themes). The folders holding what's
+// left out are taken file by file and folder by folder; the rest whole.
+func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extras []string) (*selection, error) {
 	pt, err := ix.SystemParts(read)
 	if err != nil {
 		return nil, err
@@ -108,7 +109,7 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 		}
 	}
 	for _, x := range pt.Extras {
-		if !allExtras && !wantExtra[x.Folder] {
+		if !wantExtra[x.Folder] {
 			skipDir[x.Folder] = true
 		}
 	}

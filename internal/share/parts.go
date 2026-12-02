@@ -3,6 +3,7 @@ package share
 import (
 	"database/sql"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -299,7 +300,7 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	if err := ix.systemFiles(pt, dirs, lists, byKey); err != nil {
 		return nil, false, err
 	}
-	pt.Extras = extras(pt, dirs, kids, visited)
+	pt.Extras = ix.extras(pt, dirs, kids, visited)
 	return pt, whole, nil
 }
 
@@ -390,7 +391,9 @@ func marks(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",
 // extras: the big folders that go with no system and hold nothing that does (TeknoParrot's
 // games beside a LaunchBox; a front-end's second collection), biggest first, at most 8: at
 // least 10 GB and 0.5% of the build. One holding two or more that big is offered as those.
-func extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []int) []ExtraPart {
+// A BIOS folder never is: its BIOS files go with any pick. Only what's big in it and holds no
+// BIOS is (bigBios: PCSX2's texture packs, Mupen64Plus's hi-res textures).
+func (ix *Index) extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []int) []ExtraPart {
 	held := map[string]bool{} // folders holding something that goes with a system or is an emulator
 	hold := func(p string) {
 		for !held[p] {
@@ -431,10 +434,99 @@ func extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []int) []Extra
 		out = append(out, ExtraPart{Folder: dirs[i].path, Size: dirs[i].size, Files: dirs[i].count})
 	}
 	for _, i := range visited {
-		if d := dirs[i]; d.did != 0 && !held[d.path] && held[parentOf(d.path)] && d.size >= least {
+		d := dirs[i]
+		if d.did == 0 || held[d.path] || !held[parentOf(d.path)] {
+			continue
+		}
+		if biosFolder(d.path) {
+			for _, k := range ix.bigBios(dirs, kids, i) {
+				out = append(out, ExtraPart{Folder: dirs[k].path, Size: dirs[k].size, Files: dirs[k].count})
+			}
+		} else if d.size >= least {
 			offer(i)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Size > out[j].Size })
 	return out[:min(len(out), 8)]
+}
+
+// biosFolder: a folder Bioses reads: one named bios, or RetroArch's system folder.
+func biosFolder(p string) bool {
+	l := strings.ToLower(p)
+	return path.Base(l) == "bios" || l == "retroarch/system" || strings.HasSuffix(l, "/retroarch/system")
+}
+
+// bigBiosLeast: the least a folder in a BIOS folder is to be a tick of its own (BIOS files
+// are MBs; a few hundred for a console's firmware).
+const bigBiosLeast = 10e9
+
+// bigBios: the folders in BIOS folder i of at least bigBiosLeast that hold no BIOS. One that
+// might (holdsBios, leaving its own folders that big out) is looked into the same way.
+func (ix *Index) bigBios(dirs []tdir, kids map[int64][]int, i int) []int {
+	var out []int
+	for _, k := range kids[dirs[i].did] {
+		if dirs[k].size < bigBiosLeast {
+			continue
+		}
+		if ix.holdsBios(dirs, kids, k) {
+			out = append(out, ix.bigBios(dirs, kids, k)...)
+		} else {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// holdsBios: folder i, its folders of at least bigBiosLeast left out, might hold BIOS files.
+// It has at most biosMaxSub files (more is something else: PCSX2's texture packs), and one
+// of them is a BIOS known by its name, or one could be a BIOS (not notes, pictures or
+// settings, and under 1 GB) and most of the folder isn't files of 1 GB and up (Mupen64Plus's
+// texture packs, a few of them small). When it can't tell, yes.
+func (ix *Index) holdsBios(dirs []tdir, kids map[int64][]int, i int) bool {
+	var big []int
+	n := dirs[i].count
+	for _, k := range kids[dirs[i].did] {
+		if dirs[k].size >= bigBiosLeast {
+			big = append(big, k)
+			n -= dirs[k].count
+		}
+	}
+	if n > biosMaxSub {
+		return false
+	}
+	var maybe bool
+	var all, bulk int64 // bytes, and bytes in files of 1 GB and up
+	queue := []int{i}
+	for len(queue) > 0 {
+		j := queue[0]
+		queue = queue[1:]
+		rows, err := ix.db.Query("SELECT df.name, f.size FROM dir_files df JOIN files f ON f.fid = df.fid WHERE df.did = ?", dirs[j].did)
+		if err != nil {
+			return true
+		}
+		for rows.Next() {
+			var name string
+			var size sql.NullInt64
+			if rows.Scan(&name, &size) != nil {
+				continue
+			}
+			if DescribeBios("", name, size.Int64).Known {
+				rows.Close()
+				return true
+			}
+			all += size.Int64
+			if size.Int64 >= 1e9 {
+				bulk += size.Int64
+			} else if !notBios[strings.ToLower(path.Ext(name))] {
+				maybe = true
+			}
+		}
+		rows.Close()
+		for _, k := range kids[dirs[j].did] {
+			if j != i || !slices.Contains(big, k) {
+				queue = append(queue, k)
+			}
+		}
+	}
+	return maybe && bulk*10 < all*9
 }

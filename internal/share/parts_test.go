@@ -140,6 +140,14 @@ func TestPartsRetroBat(t *testing.T) {
 		"RetroBat/emulators/retroarch/retroarch.exe": 0, "RetroBat/emulators/rpcs3/dev_hdd0/game/BLUS0/EBOOT.BIN": big,
 		"RetroBat/emulators/dolphin-emu/Dolphin.exe": 0, "RetroBat/emulators/unused/unused.exe": 0,
 		"RetroBat/bios/scph.bin": 0,
+		// in the BIOS folder, the texture packs are ticks of their own; the BIOS files beside
+		// them (and in a folder that holds one) go with any pick
+		"RetroBat/bios/pcsx2/bios/ps2-0230a.bin": 0, "RetroBat/bios/pcsx2/textures/SLUS-00001/a.dds": big * 2,
+		"RetroBat/bios/Mupen64plus/IPL_JAP.n64": 0, "RetroBat/bios/Mupen64plus/hires_texture/pack.htc": big,
+		"RetroBat/bios/dolphin-emu/Sys/GC/USA/IPL.bin": 0, "RetroBat/bios/ps2hdd/scph39001.bin": 0,
+		// a small pack doesn't make hires_texture a BIOS folder; a folder that's mostly one big
+		// file but holds a BIOS known by name stays
+		"RetroBat/bios/Mupen64plus/hires_texture/small.hts": 79e6, "RetroBat/bios/ps2hdd/hdd.raw": big,
 	})
 	pt, err := ix.SystemParts(testReader(map[string]string{
 		"RetroBat/emulationstation/.emulationstation/es_systems.cfg": `<?xml version="1.0"?><systemList>
@@ -158,7 +166,9 @@ RetroBat/roms/psx: RetroBat/roms/psx, RetroBat/saves/psx
 emulator RetroBat/emulators/dolphin-emu: RetroBat/roms/gamecube
 emulator RetroBat/emulators/retroarch: RetroBat/roms/gamecube, RetroBat/roms/psx
 emulator RetroBat/emulators/rpcs3: RetroBat/roms/ps3
-emulator RetroBat/emulators/unused: `)
+emulator RetroBat/emulators/unused:
+extra RetroBat/bios/pcsx2/textures
+extra RetroBat/bios/Mupen64plus/hires_texture`)
 }
 
 // HyperSpin: a folder per system with its games in Roms, named as in Databases (a folder of

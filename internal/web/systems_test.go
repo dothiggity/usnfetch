@@ -80,7 +80,7 @@ func TestPickSystems(t *testing.T) {
 	}
 
 	// Nintendo 64 and Sega Genesis, with RetroArch, without the collection
-	sel, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis"}, []string{"LaunchBox/Emulators/RetroArch"}, []string{}, false)
+	sel, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis"}, []string{"LaunchBox/Emulators/RetroArch"}, []string{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,14 +113,24 @@ func TestPickSystems(t *testing.T) {
 		t.Errorf("systems taken whole: %v", sysIn)
 	}
 
-	// the collection comes along unless it's left out (picks kept from before it was offered)
-	if with, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64"}, nil, nil, true); err != nil || !(&app.Job{FileSel: with.sel}).Wants("Collection/Games/Speed Gremlin/game.exe") {
-		t.Errorf("the collection isn't in a pick that doesn't say: %v", err)
+	// the collection and the emulators come only when they're named
+	for _, c := range []struct {
+		extras []string
+		want   bool
+	}{{nil, false}, {[]string{"Collection"}, true}} {
+		with, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64"}, nil, c.extras)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := &app.Job{FileSel: with.sel}
+		if j.Wants("Collection/Games/Speed Gremlin/game.exe") != c.want || j.Wants("LaunchBox/Emulators/RetroArch/retroarch.exe") {
+			t.Errorf("extras %v: collection %v (want %v), RetroArch %v", c.extras, j.Wants("Collection/Games/Speed Gremlin/game.exe"), c.want, j.Wants("LaunchBox/Emulators/RetroArch/retroarch.exe"))
+		}
 	}
 
 	// everything picked: the whole share
 	all, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis", "LaunchBox/Games/Sony Playstation"},
-		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"}, []string{"Collection"}, false)
+		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"}, []string{"Collection"})
 	if err != nil || all.sel != nil || all.count != int64(len(files)) {
 		t.Errorf("all of it: %v, %d files, %v", all.sel, all.count, err)
 	}
