@@ -146,6 +146,13 @@ func (s *Server) shareOnDisk(w http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
+	if b["one_per_game"] == true { // the files the download will have (oneper.go)
+		if sysIn, _ := systemsIn(ix, sel); len(sysIn) > 0 {
+			if sel, _, _, err = s.pickedOnePerGame(ix, b, sel); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if sel.count > 400_000 {
 		return map[string]any{"counted": false}, nil
 	}

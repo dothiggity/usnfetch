@@ -77,11 +77,12 @@ func TestOnlyRegions(t *testing.T) {
 	ix := testBuild(t, map[string]int64{
 		"roms/snes/Echo Lagoon (USA).sfc": 0, "roms/snes/Echo Lagoon (Japan).sfc": 0, "roms/snes/Pixel Harbor (Japan).sfc": 0,
 		"roms/snes/Turbo Badger.sfc": 0, "roms/snes/gamelist.xml": 0, "roms/n64/Cloud Pilot (USA).z64": 0,
+		"roms/snes/snap/Echo Lagoon (Japan).mp4": 0,
 	})
-	for _, x := range []struct {
+	for _, x := range []struct { // the game list and the artwork folder are kept as they are
 		only       bool
 		keep, left int
-	}{{false, 3, 1}, {true, 2, 2}} {
+	}{{false, 5, 1}, {true, 4, 2}} {
 		keep, left, err := ix.OnePerGame("roms/snes", usa, x.only)
 		if err != nil || len(keep) != x.keep || left != x.left {
 			t.Errorf("only %v: kept %s, %d left out (%v); want %d kept, %d left out", x.only, names(keep), left, err, x.keep, x.left)

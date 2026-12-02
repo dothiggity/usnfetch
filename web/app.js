@@ -1373,7 +1373,10 @@ const safeSeg = (x) => String(x || "").replace(/[<>:"|?*\x00-\x1f]/g, "_").repla
 // the job shows as picked) and picked ([path, {folder, count, size}], instead of what
 // is ticked in the share page).
 async function reviewDownload(s, sel, done, more = {}) {
-  const plan = await api(`/shares/${s.id}/plan`, { body: sel || {} });
+  // one copy per game: as it was last time for this share (a pick with one more system keeps it)
+  const oneKey = "oneper." + s.id;
+  let one = !!store.get(oneKey, false);
+  const plan = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } });
   let mode = plan.extract_default;
   const name = h("input", { class: "input", value: plan.name });
   const dest = h("div", { class: "dest mono" });
@@ -1412,7 +1415,7 @@ async function reviewDownload(s, sel, done, more = {}) {
     const seq = ++haveSeq;
     haveLine.textContent = " · checking…";
     let r;
-    try { r = await api(`/shares/${s.id}/ondisk`, { body: { ...(sel || {}), name: name.value.trim() } }); }
+    try { r = await api(`/shares/${s.id}/ondisk`, { body: { ...(sel || {}), name: name.value.trim(), one_per_game: one } }); }
     catch (e) { haveLine.textContent = ""; return; }
     if (seq !== haveSeq) return;
     allThere = false; haveBytes = 0;
@@ -1487,21 +1490,23 @@ async function reviewDownload(s, sel, done, more = {}) {
         : !x.files ? h("div", { class: "note bad" }, "Nothing here has a place in this library.") : null);
   }
   // one copy per game: when the selection takes whole system folders, each game's best release only
-  let one = false;
   const filesV = h("div", { class: "v" }, plan.files.toLocaleString()), sizeV = h("div", { class: "v" }, fmtBytes(plan.size));
-  const oneNote = h("span", { class: "faint small" });
+  const oneWords = (r) => one && r.one ? ` · ${r.one.games.toLocaleString()} games, ${r.one.left_out.toLocaleString()} files of other ${plan.regions_only ? "releases and regions" : "releases"} left out` : "";
+  const oneNote = h("span", { class: "faint small" }, oneWords(plan));
   const regions = (plan.regions || []).join(", ");
   const oneBox = plan.one_can ? h("label", { class: "check", title: "Of each game's regions, revisions and betas, only the best release (with all its discs)" +
       (plan.regions_only ? `. Games released in none of ${regions} are left out.` : "") },
-    h("input", { type: "checkbox", onchange: async (ev) => {
+    h("input", { type: "checkbox", checked: one, onchange: async (ev) => {
       one = ev.target.checked;
+      store.set(oneKey, one);
       let r;
       ev.target.disabled = true;
       put(oneNote, " · ", h("span", { class: "spin" }), one ? " finding the best copy of each game…" : " counting it all again…");
       try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); } catch (e) { oneNote.textContent = ""; fail(e); return; } finally { ev.target.disabled = false; }
       filesV.textContent = r.files.toLocaleString(); sizeV.textContent = fmtBytes(r.size);
       plan.size = r.size;
-      oneNote.textContent = one && r.one ? ` · ${r.one.games.toLocaleString()} games, ${r.one.left_out.toLocaleString()} files of other ${plan.regions_only ? "releases and regions" : "releases"} left out` : "";
+      oneNote.textContent = oneWords(r);
+      countHave();
       showSpace();
       if (lib) showTarget();
     } }), `One copy per game (${regions} ${plan.regions_only ? "only" : "first"})`, oneNote) : null;

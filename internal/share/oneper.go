@@ -147,9 +147,9 @@ func bestRelease(files []GameFile, prefer []string, only bool) []GameFile {
 }
 
 // OnePerGame: of a system folder's games, the files of each one's best release (BestRelease;
-// only: of those in the preferred regions, leaving out the games with none); and how many
-// files were left out (other regions, revisions, betas). Artwork, game lists and the like
-// aren't games, so they're neither kept nor counted.
+// only: of those in the preferred regions, leaving out the games with none), and what in it
+// isn't a game (its artwork and video folders, its game list: the front-end shows them); and
+// how many files were left out (other regions, revisions, betas).
 func (ix *Index) OnePerGame(folder string, prefer []string, only bool) ([]GameFile, int, error) {
 	d, err := ix.Dir(folder)
 	if err != nil || d == nil {
@@ -157,9 +157,11 @@ func (ix *Index) OnePerGame(folder string, prefer []string, only bool) ([]GameFi
 	}
 	groups := map[string][]GameFile{}
 	var keys []string
+	var other []GameFile // not a game: kept whole
 	add := func(g GameFile) {
 		k := gameKey(g.Name, g.Folder)
 		if k == "" {
+			other = append(other, g)
 			return
 		}
 		if _, ok := groups[k]; !ok {
@@ -220,5 +222,5 @@ func (ix *Index) OnePerGame(folder string, prefer []string, only bool) ([]GameFi
 			}
 		}
 	}
-	return keep, left, drows.Err()
+	return append(keep, other...), left, drows.Err()
 }

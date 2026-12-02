@@ -29,7 +29,8 @@ func systemsIn(ix *share.Index, sel *selection) ([]share.System, error) {
 }
 
 // onePerGame narrows sel: each system folder it takes whole becomes the files of each game's
-// best release; the rest of it (other folders, single files) stays as it was. games: how many
+// best release, and what in it isn't a game (artwork, game lists); the rest of it (other
+// folders, single files) stays as it was. games: how many
 // games, left: the files left out.
 func (s *Server) onePerGame(ix *share.Index, sel *selection) (out *selection, games, left int, err error) {
 	systems, err := systemsIn(ix, sel)
@@ -50,7 +51,7 @@ func (s *Server) onePerGame(ix *share.Index, sel *selection) (out *selection, ga
 		left += l
 		seen := map[string]bool{}
 		for _, g := range keep {
-			if k := strings.ToLower(share.TitleKey(share.GameTitle(g.Name))); !seen[k] {
+			if k := strings.ToLower(share.TitleKey(share.GameTitle(g.Name))); share.IsGame(g.Name, g.Folder) && !seen[k] { // (its artwork and game list come too)
 				seen[k] = true
 				games++
 			}
