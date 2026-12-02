@@ -66,12 +66,23 @@ func partsOf(pt *Parts) string {
 		if len(e.Also) > 0 {
 			also = " (also " + strings.Join(e.Also, ", ") + ")"
 		}
-		l = append(l, strings.Join(strings.Fields("emulator "+e.Folder+": "+strings.Join(e.Systems, ", ")+also), " "))
+		runs := ""
+		if len(e.Runs) > 0 {
+			runs = " (runs " + strings.Join(e.Runs, ", ") + ")"
+		}
+		l = append(l, strings.Join(strings.Fields("emulator "+e.Folder+": "+strings.Join(e.Systems, ", ")+runs+also), " "))
 	}
 	for _, x := range pt.Extras {
 		l = append(l, "extra "+x.Folder)
 	}
-	return strings.Join(l, "\n")
+	var bios []string
+	for _, b := range pt.Bios {
+		sys := append([]string{}, b.Systems...)
+		sort.Strings(sys)
+		bios = append(bios, fmt.Sprintf("bios %s (%d bytes): %s", b.Path, b.Size, strings.Join(sys, ", ")))
+	}
+	sort.Strings(bios)
+	return strings.Join(append(l, bios...), "\n")
 }
 
 func checkParts(t *testing.T, pt *Parts, frontend, base, emuDir, want string) {
@@ -90,9 +101,10 @@ func checkParts(t *testing.T, pt *Parts, frontend, base, emuDir, want string) {
 const big = 20e9 // a big folder's file: 10 GB and up are offered on their own
 
 // LaunchBox: a platform named otherwise than its games folder ("Arcade (MAME)", Games\Arcade)
-// keeps its artwork; the emulators each platform uses come from Data/Emulators.xml (one a
-// platform with its games in the emulator's folder uses, by that name); a big collection
-// beside LaunchBox gets its own tick, a folder named like a system deep in it isn't one.
+// keeps its artwork; the emulators each platform uses, and its default, come from
+// Data/Emulators.xml (one a platform with its games in the emulator's folder uses, by that
+// name); a big collection beside LaunchBox gets its own tick, a folder named like a system
+// deep in it isn't one.
 func TestPartsLaunchBox(t *testing.T) {
 	ix := testBuild(t, map[string]int64{
 		"LaunchBox/LaunchBox.exe": 0, "LaunchBox/Data/Platforms.xml": 0, "LaunchBox/Data/Emulators.xml": 0,
@@ -109,7 +121,7 @@ func TestPartsLaunchBox(t *testing.T) {
 		"LaunchBox/Data/Emulators.xml": `<LaunchBox><Emulator><ID>e1</ID><ApplicationPath>Emulators\MAME\mame.exe</ApplicationPath></Emulator>
 <Emulator><ID>e2</ID><ApplicationPath>..\LaunchBox\Emulators\Mupen64Plus\mupen64plus.exe</ApplicationPath></Emulator>
 <Emulator><ID>e3</ID><ApplicationPath>Emulators\Other\other.exe</ApplicationPath></Emulator>
-<EmulatorPlatform><Emulator>e1</Emulator><Platform>Arcade (MAME)</Platform></EmulatorPlatform>
+<EmulatorPlatform><Emulator>e1</Emulator><Platform>Arcade (MAME)</Platform><Default>true</Default></EmulatorPlatform>
 <EmulatorPlatform><Emulator>e2</Emulator><Platform>Nintendo 64</Platform></EmulatorPlatform>
 <EmulatorPlatform><Emulator>e3</Emulator><Platform>Sega Model 2</Platform></EmulatorPlatform></LaunchBox>`,
 	}))
@@ -119,7 +131,7 @@ func TestPartsLaunchBox(t *testing.T) {
 	checkParts(t, pt, LaunchBox, "LaunchBox", "LaunchBox/Emulators", `
 LaunchBox/Games/Arcade: LaunchBox/Games/Arcade, LaunchBox/Images/Arcade (MAME), LaunchBox/Videos/Arcade (MAME), LaunchBox/Data/Platforms/Arcade (MAME).xml
 LaunchBox/Games/Nintendo 64: LaunchBox/Games/Nintendo 64, LaunchBox/Images/Nintendo 64, LaunchBox/Videos/Nintendo 64, LaunchBox/Data/Platforms/Nintendo 64.xml
-emulator LaunchBox/Emulators/MAME: LaunchBox/Games/Arcade
+emulator LaunchBox/Emulators/MAME: LaunchBox/Games/Arcade (runs LaunchBox/Games/Arcade)
 emulator LaunchBox/Emulators/Mupen64Plus: LaunchBox/Games/Nintendo 64
 emulator LaunchBox/Emulators/Other: (also Sega Model 2)
 extra TeknoParrot/Games
@@ -130,12 +142,19 @@ extra TeknoParrot/GamesNotAdded`)
 }
 
 // RetroBat: es_systems.cfg says which emulators each system uses ("libretro" is RetroArch);
-// an emulator holding a system's games (rpcs3) goes with that system.
+// an emulator holding a system's games (rpcs3) goes with that system. BIOS files go with the
+// systems that use them: one known by its name with its system (and the others it serves:
+// the Neo Geo BIOS with the arcade systems), an emulator's folder in the BIOS folder with
+// the systems it runs (Dreamcast's with NAOMI), less the big folders in it; not one that's
+// for a system the build hasn't got (PCSX2's), or for nothing it can tell.
 func TestPartsRetroBat(t *testing.T) {
 	ix := testBuild(t, map[string]int64{
 		"RetroBat/retrobat.exe": 0, "RetroBat/emulationstation/.emulationstation/es_systems.cfg": 0,
 		"RetroBat/roms/psx/Pixel Harbor (USA).chd": 0, "RetroBat/roms/psx/images/Pixel Harbor.png": 0, "RetroBat/roms/psx/gamelist.xml": 0,
 		"RetroBat/roms/ps3/Cloud Pilot.ps3/PS3_GAME/EBOOT.BIN": 0, "RetroBat/roms/gamecube/Echo Lagoon.rvz": 0,
+		"RetroBat/roms/mame/rallyx.zip": 0, "RetroBat/roms/neogeo/kof98.zip": 0, "RetroBat/roms/naomi/ggx.zip": 0, "RetroBat/roms/n64/Turbo Badger (USA).z64": 0,
+		"RetroBat/bios/scph5501.bin": 5, "RetroBat/bios/neogeo.zip": 7, "RetroBat/bios/bios_md.bin": 0, "RetroBat/bios/readme.txt": 0,
+		"RetroBat/bios/mame/samples/rallyx.zip": 11, "RetroBat/bios/dc/dc_boot.bin": 13, "RetroBat/bios/Machines/MSX/config.ini": 0,
 		"RetroBat/saves/psx/Pixel Harbor.srm": 0, "RetroBat/saves/gamecube/card.raw": 0,
 		"RetroBat/emulators/retroarch/retroarch.exe": 0, "RetroBat/emulators/rpcs3/dev_hdd0/game/BLUS0/EBOOT.BIN": big,
 		"RetroBat/emulators/dolphin-emu/Dolphin.exe": 0, "RetroBat/emulators/unused/unused.exe": 0,
@@ -161,14 +180,24 @@ func TestPartsRetroBat(t *testing.T) {
 	}
 	checkParts(t, pt, RetroBat, "RetroBat", "RetroBat/emulators", `
 RetroBat/roms/gamecube: RetroBat/roms/gamecube, RetroBat/saves/gamecube
+RetroBat/roms/mame: RetroBat/roms/mame
+RetroBat/roms/n64: RetroBat/roms/n64
+RetroBat/roms/naomi: RetroBat/roms/naomi
+RetroBat/roms/neogeo: RetroBat/roms/neogeo
 RetroBat/roms/ps3: RetroBat/roms/ps3
 RetroBat/roms/psx: RetroBat/roms/psx, RetroBat/saves/psx
-emulator RetroBat/emulators/dolphin-emu: RetroBat/roms/gamecube
-emulator RetroBat/emulators/retroarch: RetroBat/roms/gamecube, RetroBat/roms/psx
-emulator RetroBat/emulators/rpcs3: RetroBat/roms/ps3
+emulator RetroBat/emulators/dolphin-emu: RetroBat/roms/gamecube (runs RetroBat/roms/gamecube)
+emulator RetroBat/emulators/retroarch: RetroBat/roms/gamecube, RetroBat/roms/psx (runs RetroBat/roms/psx)
+emulator RetroBat/emulators/rpcs3: RetroBat/roms/ps3 (runs RetroBat/roms/ps3)
 emulator RetroBat/emulators/unused:
 extra RetroBat/bios/pcsx2/textures
-extra RetroBat/bios/Mupen64plus/hires_texture`)
+extra RetroBat/bios/Mupen64plus/hires_texture
+bios RetroBat/bios/Mupen64plus (1 bytes): RetroBat/roms/n64
+bios RetroBat/bios/dc (13 bytes): RetroBat/roms/naomi
+bios RetroBat/bios/dolphin-emu (1 bytes): RetroBat/roms/gamecube
+bios RetroBat/bios/mame (11 bytes): RetroBat/roms/mame, RetroBat/roms/naomi, RetroBat/roms/neogeo
+bios RetroBat/bios/neogeo.zip (7 bytes): RetroBat/roms/mame, RetroBat/roms/naomi, RetroBat/roms/neogeo
+bios RetroBat/bios/scph5501.bin (5 bytes): RetroBat/roms/psx`)
 }
 
 // HyperSpin: a folder per system with its games in Roms, named as in Databases (a folder of
@@ -255,10 +284,10 @@ Arcade/ScummVM/roms: Arcade/Databases/ScummVM, Arcade/ScummVM
 Arcade/Sega CD/CDImages: Arcade/Databases/Sega CD, Arcade/Sega CD
 Arcade/Sony Playstation 2/Roms: Arcade/Databases/Sony Playstation 2, Arcade/Media/Sony Playstation 2, Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2, Arcade/RocketLauncher/Settings/Sony Playstation 2, Arcade/Sony Playstation 2
 Arcade/Taito Type X2: Arcade/Databases/Taito Type X2, Arcade/Taito Type X2
-emulator Arcade/Emulators/MAME: Arcade/Mame/roms
-emulator Arcade/Emulators/PCLauncher: Arcade/RocketLauncher/Taito Type X/Games
-emulator Arcade/Emulators/PCSX2: Arcade/Sony Playstation 2/Roms
-emulator Arcade/Emulators/RetroArch: Arcade/Nintendo 64/Roms
+emulator Arcade/Emulators/MAME: Arcade/Mame/roms (runs Arcade/Mame/roms)
+emulator Arcade/Emulators/PCLauncher: Arcade/RocketLauncher/Taito Type X/Games (runs Arcade/RocketLauncher/Taito Type X/Games)
+emulator Arcade/Emulators/PCSX2: Arcade/Sony Playstation 2/Roms (runs Arcade/Sony Playstation 2/Roms)
+emulator Arcade/Emulators/RetroArch: Arcade/Nintendo 64/Roms (runs Arcade/Nintendo 64/Roms)
 emulator Arcade/Emulators/ScummVM: `)
 }
 

@@ -1496,7 +1496,9 @@ async function reviewDownload(s, sel, done, more = {}) {
     h("input", { type: "checkbox", onchange: async (ev) => {
       one = ev.target.checked;
       let r;
-      try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); } catch (e) { fail(e); return; }
+      ev.target.disabled = true;
+      put(oneNote, " · ", h("span", { class: "spin" }), one ? " finding the best copy of each game…" : " counting it all again…");
+      try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); } catch (e) { oneNote.textContent = ""; fail(e); return; } finally { ev.target.disabled = false; }
       filesV.textContent = r.files.toLocaleString(); sizeV.textContent = fmtBytes(r.size);
       plan.size = r.size;
       oneNote.textContent = one && r.one ? ` · ${r.one.games.toLocaleString()} games, ${r.one.left_out.toLocaleString()} files of other ${plan.regions_only ? "releases and regions" : "releases"} left out` : "";
@@ -1532,16 +1534,19 @@ async function reviewDownload(s, sel, done, more = {}) {
     plan.active_jobs && plan.active_jobs.length ? h("div", { class: "note" }, `Another download from this share is ${plan.active_jobs[0].state}: this one starts when it finishes.`) : null,
   ], actions: [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : "Queue download", kind: "primary", ref: (b) => { queueBtn = b; if (lib) showTarget(); }, run: async () => {
     const body = lib ? { ...(sel || {}), library: lib, label: more.label, one_per_game: one } : { ...(sel || {}), name: name.value.trim(), extract: mode, existing, label: more.label, one_per_game: one };
-    const r = await api(`/shares/${s.id}/download`, { body });
+    const was = queueBtn.textContent;
+    put(queueBtn, h("span", { class: "spin" }), " Queueing…");
+    let r;
+    try { r = await api(`/shares/${s.id}/download`, { body }); } finally { queueBtn.textContent = was; }
     toast(`Queued ${r.files.toLocaleString()} file${r.files === 1 ? "" : "s"} · ${fmtBytes(r.size)}${lib && inst ? " into " + inst.name : ""}`, "ok", { label: "View in Activity", href: "#/activity" });
     if (done) done(r);
   } }] });
 }
 
 // pickSystemsDialog: some of a build's systems, each with what goes with it (artwork, videos,
-// manuals, its game list), the emulators they need, the big folders that go with no system
-// (each a tick, on until unticked), and the front-end itself; then the usual review
-// (systems.go). The picks are kept for the share, for next time.
+// manuals, its game list, the BIOS files it uses), the emulators they run with (ticked with
+// them), the big folders that go with no system (each a tick), and the front-end itself;
+// then the usual review (systems.go). The picks are kept for the share, for next time.
 async function pickSystemsDialog(s) {
   const box = h("div", { class: "stack" }, h("div", { class: "muted" }, h("span", { class: "spin" }), " Working out what goes with each system…"));
   let go = null;
@@ -1552,15 +1557,37 @@ async function pickSystemsDialog(s) {
   if (!r.systems.length) { put(box, h("div", { class: "note" }, "This build has no systems to pick from.")); return; }
   const systems = [...r.systems].sort((a, b) => a.name.localeCompare(b.name));
   const byFolder = Object.fromEntries(r.systems.map((x) => [x.folder, x]));
-  // nothing is ticked for you: what was ticked here last time, else nothing
+  // nothing is ticked when it opens: what was ticked here last time, else nothing
   const kept = store.get("pick." + s.id, null);
   const picked = new Set((kept && kept.systems || []).filter((f) => byFolder[f]));
   const emuOn = new Set((kept && kept.emulators || []).filter((f) => r.emulators.some((e) => e.folder === f)));
   const extras = r.extras || [];
+  const bios = r.bios || [];   // BIOS files and folders: each comes with any picked system that uses it
+  const biosOn = () => bios.filter((b) => b.systems.some((f) => picked.has(f)));
   const extraOn = new Set((kept && kept.extras_on || []).filter((f) => extras.some((x) => x.folder === f)));
-  // the emulators the picked systems use and aren't ticked (Tick these), when the build says
-  const unticked = () => r.emulators_known ? r.emulators.filter((e) => !emuOn.has(e.folder) && e.systems.some((f) => picked.has(f))) : [];
-  const useBtn = h("button", { class: "btn sm", type: "button", onclick: () => { for (const e of unticked()) emuOn.add(e.folder); changed(); } });
+  // ticking a system ticks the emulator it runs with, when the build says: its default, or
+  // each that can run it when none is; unticking it unticks those again, unless another
+  // picked system has them or they were ticked by hand (auto: emulator -> the systems it's for)
+  const auto = new Map(Object.entries((kept && kept.emu_auto) || {}).filter(([e]) => emuOn.has(e)).map(([e, l]) => [e, new Set(l)]));
+  const runsOf = (f) => {
+    if (!r.emulators_known) return [];
+    const def = r.emulators.filter((e) => (e.runs || []).includes(f));
+    return def.length ? def : r.emulators.filter((e) => (e.systems || []).includes(f));
+  };
+  function pickSystem(f, on) {
+    if (!on) {
+      picked.delete(f);
+      for (const [e, l] of auto) { l.delete(f); if (!l.size) { auto.delete(e); emuOn.delete(e); } }
+      return;
+    }
+    picked.add(f);
+    for (const e of runsOf(f)) {
+      if (emuOn.has(e.folder) && !auto.has(e.folder)) continue;   // ticked by hand: stays as it is
+      emuOn.add(e.folder);
+      if (!auto.has(e.folder)) auto.set(e.folder, new Set());
+      auto.get(e.folder).add(f);
+    }
+  }
   const base = r.base ? r.base.split("/").pop() : "";
   const fe = r.frontend || base || "the build";
   const names = (l) => l.length > 3 ? `${l.slice(0, 3).join(", ")} and ${l.length - 3} more` : l.join(", ");
@@ -1572,23 +1599,18 @@ async function pickSystemsDialog(s) {
   const sysBox = h("div", { class: "syspick" }), emuBox = h("div", { class: "syspick short" }), extraBox = h("div", { class: "syspick short" }), sums = h("div");
   const ownName = (x) => x.own || x.folder.split("/").pop();   // what the build calls it (not "Roms")
   const shown = () => { const w = filt.value.trim().toLowerCase(); return systems.filter((x) => !w || `${x.name} ${ownName(x)}`.toLowerCase().includes(w)); };
-  const setAll = (on) => { for (const x of shown()) on ? picked.add(x.folder) : picked.delete(x.folder); changed(); };
+  const setAll = (on) => { for (const x of shown()) pickSystem(x.folder, on); changed(); };
   function drawSystems() {
     const list = shown();
     put(sysBox, list.length ? list.map((x) => {
       const own = ownName(x);   // a LaunchBox platform's or HyperSpin system's own name, when it's shown by another
-      return row(picked.has(x.folder), (ev) => { ev.target.checked ? picked.add(x.folder) : picked.delete(x.folder); changed(false); },
+      return row(picked.has(x.folder), (ev) => { pickSystem(x.folder, ev.target.checked); changed(false); },
         x.name, own.toLowerCase() !== x.name.toLowerCase() ? own : "", `${x.games.toLocaleString()} game${x.games === 1 ? "" : "s"}`, x.size);
     }) : h("div", { class: "faint small", style: { padding: "8px 11px" } }, "No system matches that."));
   }
   function drawEmus() {
-    put(emuBox, r.emulators.map((e) => row(emuOn.has(e.folder), (ev) => { ev.target.checked ? emuOn.add(e.folder) : emuOn.delete(e.folder); changed(false); },
+    put(emuBox, r.emulators.map((e) => row(emuOn.has(e.folder), (ev) => { ev.target.checked ? emuOn.add(e.folder) : emuOn.delete(e.folder); auto.delete(e.folder); changed(false); },
       e.name, r.emulators_known ? (e.systems.length || (e.also || []).length ? "for " + usedBy(e) : `${fe} doesn't use it`) : "", null, e.size)));
-  }
-  function drawUse() {
-    const l = unticked();
-    useBtn.classList.toggle("hidden", !l.length);
-    useBtn.textContent = `Tick the ${l.length === 1 ? "one" : l.length} your systems use (${fmtBytes(l.reduce((a, e) => a + e.size, 0))})`;
   }
   function drawExtras() {
     put(extraBox, extras.map((x) => row(extraOn.has(x.folder), (ev) => { ev.target.checked ? extraOn.add(x.folder) : extraOn.delete(x.folder); changed(false); },
@@ -1597,6 +1619,7 @@ async function pickSystemsDialog(s) {
   function drawSums() {
     let sys = 0, emu = 0, extra = 0;
     for (const f of picked) sys += byFolder[f].size;
+    for (const b of biosOn()) sys += b.size;
     for (const e of r.emulators) if (emuOn.has(e.folder)) emu += e.size;
     for (const x of extras) if (extraOn.has(x.folder)) extra += x.size;
     const cells = [
@@ -1609,10 +1632,11 @@ async function pickSystemsDialog(s) {
     go.disabled = !picked.size;
     go.title = picked.size ? "" : "Tick the systems you want";
   }
-  function changed(redraw = true) {
-    if (redraw) { drawSystems(); drawEmus(); drawExtras(); }
-    drawUse(); drawSums();
-    store.set("pick." + s.id, { systems: [...picked], emulators: [...emuOn], extras_on: [...extraOn] });
+  function changed(redraw = true) {   // the emulators are drawn again either way: a system's tick ticks some
+    if (redraw) { drawSystems(); drawExtras(); }
+    drawEmus(); drawSums();
+    store.set("pick." + s.id, { systems: [...picked], emulators: [...emuOn], extras_on: [...extraOn],
+      emu_auto: Object.fromEntries([...auto].map(([e, l]) => [e, [...l]])) });
   }
   function review() {
     const on = extras.filter((x) => extraOn.has(x.folder));
@@ -1620,23 +1644,26 @@ async function pickSystemsDialog(s) {
     const items = [...picked].map((f) => [byFolder[f].name, { folder: true, size: byFolder[f].size, count: byFolder[f].files }])
       .concat(r.emulators.filter((e) => emuOn.has(e.folder)).map((e) => [`${e.name} (emulator)`, { folder: true, size: e.size, count: e.files }]))
       .concat(on.map((x) => [x.folder, { folder: true, size: x.size, count: x.files }]))
+      .concat(biosOn().length ? [["Their BIOS files", { folder: true, size: biosOn().reduce((a, b) => a + b.size, 0), count: biosOn().reduce((a, b) => a + b.files, 0) }]] : [])
       .concat([[`${base || "The build"} itself and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
-    reviewDownload(s, sel, () => close(), { picked: items }).catch(fail);
+    go.disabled = true;
+    put(go, h("span", { class: "spin" }), " Working out the files…");
+    reviewDownload(s, sel, () => close(), { picked: items }).catch(fail).finally(() => { go.textContent = "Review & download…"; go.disabled = !picked.size; });
   }
   drawSystems(); drawEmus(); drawExtras();
   put(box,
-    h("div", { class: "muted" }, "Each system comes with its games, artwork, videos, manuals and game list. ",
-      `${base || "The build"} itself and the rest (themes, BIOS files, playlists: ${fmtBytes(r.rest)}) always come along. Nothing else does unless you tick it.`),
+    h("div", { class: "muted" }, `Each system comes with its games, artwork, videos, manuals and game list${bios.length ? ", and the BIOS files it uses" : ""}. `,
+      `${base || "The build"} itself and the rest (themes, playlists, ${bios.length ? "BIOS files not matched to a system" : "BIOS files"}: ${fmtBytes(r.rest)}) always come along. Nothing else does unless you tick it.`),
     sums,   // in view while ticking: the lists scroll in their own boxes
     h("div", { class: "syspick-head" }, filt, h("button", { class: "btn sm", type: "button", onclick: () => setAll(true) }, "All"), h("button", { class: "btn sm", type: "button", onclick: () => setAll(false) }, "None")),
     sysBox,
     r.emulators.length ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Emulators"),
-      h("div", { class: "help" }, r.emulators_known ? `Each one says which systems use it, from ${fe}'s settings. ` : "The build doesn't say which systems use which. ", useBtn),
+      h("div", { class: "help" }, r.emulators_known ? `Ticking a system ticks the emulator ${fe} runs it with. Each one says which systems can use it, from ${fe}'s settings.` : "The build doesn't say which systems use which, so tick the ones you need."),
       emuBox) : null,
     extras.length ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Big folders"),
       h("div", { class: "help" }, "These go with none of the systems: other collections, a system named differently, or texture packs in a BIOS folder."),
       extraBox) : null);
-  drawUse(); drawSums();
+  drawSums();
   setTimeout(() => filt.focus(), 30);
 }
 

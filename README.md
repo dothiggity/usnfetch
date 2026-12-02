@@ -80,11 +80,11 @@ Settings, the catalog and your downloads stay. The release notes say if anything
   never came out in them: set the regions to USA for USA copies only. Games with no region in
   their name, like arcade sets, still come.
 - **Pick systems** on a build's page downloads only the systems you tick. Each comes with its
-  art, videos, manuals and game list, and the front-end itself always comes along. It knows
-  LaunchBox, RetroBat, HyperSpin and Batocera builds. Emulators can be ticked too, and each
-  says which systems use it. Big folders that go with none of the systems, like another
-  collection of games or texture packs, are listed so you can add them. Nothing is ticked
-  for you.
+  art, videos, manuals, game list and the BIOS files it uses, and the front-end itself always
+  comes along. It knows LaunchBox, RetroBat, HyperSpin and Batocera builds. Ticking a system
+  ticks the emulator it runs with. Other emulators can be ticked too, and each says which
+  systems use it. Big folders that go with none of the systems, like another collection of
+  games or texture packs, are listed so you can add them. Nothing is ticked when it opens.
 - **Providers** with the same priority download together. A lower one (bigger number) only
   fills in what the others are missing, which is what you want for a block account.
 - **Advanced settings** stay hidden until you turn on Show advanced at the top of Settings.

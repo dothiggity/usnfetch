@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -10,8 +11,9 @@ import (
 )
 
 // Picking systems (share.SystemParts): a download of a few of a build's systems, with what
-// goes with each (its artwork, videos, manuals, game lists), the emulators picked and the big
-// folders kept, and the rest of the build (the front-end itself, BIOS files, themes) as it is.
+// goes with each (its artwork, videos, manuals, game lists, the BIOS files it uses), the
+// emulators picked and the big folders kept, and the rest of the build (the front-end itself,
+// themes, BIOS files of no system it can tell) as it is.
 
 func (s *Server) systemRoutes() {
 	// what can be picked: the systems, the emulators (and which systems use each, when the
@@ -36,11 +38,11 @@ func (s *Server) systemRoutes() {
 		}
 		emus := make([]map[string]any, 0, len(pt.Emulators))
 		for _, e := range pt.Emulators {
-			var used any // nil: not known
+			var used, runs any // nil: not known
 			if pt.UsesKnown {
-				used = append([]string{}, e.Systems...)
+				used, runs = append([]string{}, e.Systems...), append([]string{}, e.Runs...)
 			}
-			emus = append(emus, map[string]any{"name": e.Name, "folder": e.Folder, "size": e.Size, "files": e.Files, "systems": used,
+			emus = append(emus, map[string]any{"name": e.Name, "folder": e.Folder, "size": e.Size, "files": e.Files, "systems": used, "runs": runs,
 				"also": append([]string{}, e.Also...)})
 			rest, restFiles = rest-e.Size, restFiles-e.Files
 		}
@@ -49,7 +51,12 @@ func (s *Server) systemRoutes() {
 			extras = append(extras, map[string]any{"folder": x.Folder, "size": x.Size, "files": x.Files})
 			rest, restFiles = rest-x.Size, restFiles-x.Files
 		}
-		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras,
+		bios := make([]map[string]any, 0, len(pt.Bios))
+		for _, b := range pt.Bios {
+			bios = append(bios, map[string]any{"path": b.Path, "folder": b.Folder, "size": b.Size, "files": b.Files, "systems": b.Systems})
+			rest, restFiles = rest-b.Size, restFiles-b.Files
+		}
+		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras, "bios": bios,
 			"frontend": pt.Frontend, "emu_dir": pt.EmuDir, "base": pt.Base,
 			"rest": rest, "rest_files": restFiles, "size": pt.Size, "files": pt.Files}, nil
 	})
@@ -69,7 +76,8 @@ func (s *Server) shareReader(ix *share.Index) share.ReadFile {
 // pickSystems: the selection of a build's picked systems (system folders), emulators
 // (emulator folders) and big folders that go with no system (extras): everything but what
 // goes with the others. Nothing comes that wasn't named, but what goes with no system and
-// isn't big (the front-end itself, its BIOS files and themes). The folders holding what's
+// isn't big (the front-end itself, its themes), and the BIOS files of the systems picked
+// (share.BiosPart). The folders holding what's
 // left out are taken file by file and folder by folder; the rest whole.
 func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extras []string) (*selection, error) {
 	pt, err := ix.SystemParts(read)
@@ -113,7 +121,18 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 			skipDir[x.Folder] = true
 		}
 	}
-	out := &selection{label: pickLabel(names)}
+	for _, b := range pt.Bios { // BIOS files and folders: with the systems that use them
+		if slices.ContainsFunc(b.Systems, func(f string) bool { return want[f] }) {
+			continue
+		}
+		switch {
+		case !b.Folder:
+			skipFile[b.Path] = true
+		case !slices.ContainsFunc(pt.Extras, func(x share.ExtraPart) bool { return wantExtra[x.Folder] && strings.HasPrefix(x.Folder, b.Path+"/") }):
+			skipDir[b.Path] = true // (not when a big folder in it is ticked: PCSX2's texture packs)
+		}
+	}
+	out := &selection{label: pickLabel(names), sizes: map[string]int64{}}
 	if len(skipDir) == 0 && len(skipFile) == 0 { // all of it
 		out.folders, out.count, out.size = []string{""}, pt.Files, pt.Size
 		return out, nil
@@ -158,6 +177,7 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 		for _, f := range files {
 			if !skipFile[f.Path] {
 				out.exact = append(out.exact, f.Path)
+				out.sizes[f.Path] = f.Size
 				out.count++
 				out.size += f.Size
 			}

@@ -2,6 +2,7 @@
 package web
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -67,6 +68,7 @@ type Server struct {
 	lc        linkChecks         // link checks of catalog entries
 	games     listCache[gameSet] // game lists for the game search (games.go)
 	bios      listCache[biosSet] // BIOS lists for the BIOS search (bios.go)
+	sels      selCache           // what downloads picked, worked out a moment ago (selcache.go)
 	insideMu  sync.Mutex         // one share's contents worked out at a time (inside.go)
 	loginOnce sync.Once
 	loginSlot chan struct{} // one password check at a time (loginTurn)
@@ -1355,9 +1357,10 @@ func tagWanted(want string, tags []string, group func(string) string) bool {
 
 // selection is a resolved choice of files and folders of a share.
 type selection struct {
-	sel     []string // the job's file selection (nil = the whole share)
-	folders []string // selected folders, outermost only ("" = the whole share)
-	exact   []string // selected files not inside a selected folder
+	sel     []string         // the job's file selection (nil = the whole share)
+	folders []string         // selected folders, outermost only ("" = the whole share)
+	exact   []string         // selected files not inside a selected folder
+	sizes   map[string]int64 // exact's sizes, when they're known (a pick of systems)
 	count   int64
 	size    int64
 	label   string // what was picked, in words ("" = say it from the files and folders)
@@ -1450,7 +1453,7 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, err
 	}
 	b := body(r)
-	sel, err := s.resolveSel(ix, b)
+	sel, err := s.picked(ix, b)
 	if err != nil {
 		return nil, err
 	}
@@ -1459,7 +1462,7 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 	sysIn, _ := systemsIn(ix, sel)
 	var one any
 	if b["one_per_game"] == true && len(sysIn) > 0 {
-		n, games, left, err := s.onePerGame(ix, sel)
+		n, games, left, err := s.pickedOnePerGame(ix, b, sel)
 		if err != nil {
 			return nil, err
 		}
@@ -1490,13 +1493,42 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 	if f, err := app.DiskFree(st.CompleteDir); err == nil {
 		free = f
 	}
-	// archives: classify the volume-like names per folder, as the extractor will
+	// archives: classify the volume-like names per folder, as the extractor will (it reads
+	// every file name of the share: kept a while, for one copy per game turned off and on)
+	key := selKey(ix, b)
+	if one != nil {
+		key += fmt.Sprintf(" one %s %v", strings.Join(st.Regions, ","), st.RegionsOnly)
+	}
+	v, err := s.sels.remember(key+" archives", func() (any, error) {
+		arc, singles, err := archivesIn(r.Context(), ix, sel)
+		return []any{arc, singles}, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	arc, singles := v.([]any)[0].(map[string]int), v.([]any)[1].([]string)
+	var active []map[string]any
+	for _, j := range s.M.Queue() {
+		if j.Link == ss.Link {
+			active = append(active, map[string]any{"id": j.JobID, "name": j.Name, "state": j.State})
+		}
+	}
+	return map[string]any{"files": sel.count, "size": sel.size, "free": free, "complete_dir": st.CompleteDir, "sep": string(os.PathSeparator),
+		"name": name, "name_auto": nameAuto, "out_dir": outDir, "example": example, "top": top,
+		"extract_default": st.DefaultExtractMode(), "delete_archives": st.DeleteArchives, "min_free_gb": st.MinFreeGB, "archives": arc, "single_examples": singles,
+		"active_jobs": active, "install": install, "libraries": libraryList(st),
+		"one_can": len(sysIn) > 0, "one": one, "regions": st.Regions, "regions_only": st.RegionsOnly}, nil
+}
+
+// archivesIn: the archives of a selection, by kind ("rar", "split", "single", "empty"), as
+// the extractor will see them, and the first few single ones' names.
+func archivesIn(ctx context.Context, ix *share.Index, sel *selection) (map[string]int, []string, error) {
 	byDir := map[string][]string{}
 	sizes := map[string]int64{}
 	if len(sel.folders) > 0 {
-		an, err := ix.ArchiveNames(r.Context(), sel.folders)
+		an, err := ix.ArchiveNames(ctx, sel.folders)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for d, rows := range an {
 			for _, row := range rows {
@@ -1539,17 +1571,7 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 		}
 	}
 	sort.Strings(singles)
-	var active []map[string]any
-	for _, j := range s.M.Queue() {
-		if j.Link == ss.Link {
-			active = append(active, map[string]any{"id": j.JobID, "name": j.Name, "state": j.State})
-		}
-	}
-	return map[string]any{"files": sel.count, "size": sel.size, "free": free, "complete_dir": st.CompleteDir, "sep": string(os.PathSeparator),
-		"name": name, "name_auto": nameAuto, "out_dir": outDir, "example": example, "top": top,
-		"extract_default": st.DefaultExtractMode(), "delete_archives": st.DeleteArchives, "min_free_gb": st.MinFreeGB, "archives": arc, "single_examples": singles,
-		"active_jobs": active, "install": install, "libraries": libraryList(st),
-		"one_can": len(sysIn) > 0, "one": one, "regions": st.Regions, "regions_only": st.RegionsOnly}, nil
+	return arc, singles, nil
 }
 
 // shareSearch: folders and files of an open share matching words, under a folder.
@@ -1609,7 +1631,7 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) (any, err
 	if e := str(b["existing"]); e != "" && e != app.ExistingSkip && e != app.ExistingVerify && e != app.ExistingRedownload {
 		return nil, fail(400, "existing must be skip, verify or redownload", "bad_existing")
 	}
-	sel, err := s.resolveSel(ix, b)
+	sel, err := s.picked(ix, b)
 	if err != nil {
 		return nil, err
 	}
@@ -1619,7 +1641,7 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) (any, err
 	}
 	if b["one_per_game"] == true { // one copy per game (oneper.go)
 		if sysIn, _ := systemsIn(ix, sel); len(sysIn) > 0 {
-			n, _, _, err := s.onePerGame(ix, sel)
+			n, _, _, err := s.pickedOnePerGame(ix, b, sel)
 			if err != nil {
 				return nil, err
 			}

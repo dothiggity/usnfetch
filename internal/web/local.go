@@ -142,7 +142,7 @@ func (s *Server) shareOnDisk(w http.ResponseWriter, r *http.Request) (any, error
 		return nil, err
 	}
 	b := body(r)
-	sel, err := s.resolveSel(ix, b)
+	sel, err := s.picked(ix, b)
 	if err != nil {
 		return nil, err
 	}
@@ -163,23 +163,26 @@ func (s *Server) shareOnDisk(w http.ResponseWriter, r *http.Request) (any, error
 			partial++
 		}
 	}
+	if _, err := os.Stat(roots[0].Dir); err != nil { // nothing to look at when the folder does not exist
+		return map[string]any{"counted": true, "files": 0, "bytes": 0, "partial": 0, "of": sel.count, "dir": roots[0].Dir}, nil
+	}
 	if len(sel.folders) > 0 {
-		if _, err := os.Stat(roots[0].Dir); err == nil { // nothing to look at when the folder does not exist
-			err := ix.FilesUnder(r.Context(), sel.folders, func(t share.TreeFile) bool {
-				p := t.Name
-				if t.Folder != "" {
-					p = t.Folder + "/" + t.Name
-				}
-				count(p, t.Size)
-				return true
-			})
-			if err != nil {
-				return nil, err
+		err := ix.FilesUnder(r.Context(), sel.folders, func(t share.TreeFile) bool {
+			p := t.Name
+			if t.Folder != "" {
+				p = t.Folder + "/" + t.Name
 			}
+			count(p, t.Size)
+			return true
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	for _, p := range sel.exact {
-		if fe, _ := ix.FileByPath(p); fe != nil {
+		if size, ok := sel.sizes[p]; ok {
+			count(p, size)
+		} else if fe, _ := ix.FileByPath(p); fe != nil {
 			count(fe.Path, fe.Size)
 		}
 	}

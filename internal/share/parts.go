@@ -17,8 +17,9 @@ import (
 // like it among files laid out one per system (LaunchBox's Data/Platforms/<platform>.xml,
 // which lists the platform's games). The emulators folder beside the games goes emulator by
 // emulator. Big folders that go with no system (another collection of games, say) get a
-// tick of their own. The rest (the front-end itself, its themes, BIOS files, playlists) goes
-// with any pick.
+// tick of their own. BIOS files go with the systems that use them, when that can be told
+// (biosparts.go). The rest (the front-end itself, its themes, playlists, BIOS files of no
+// system it can tell) goes with any pick.
 //
 // "Laid out one per system": every one of a folder's subfolders (or files) is named like one
 // of the build's systems (Manuals often has only a few), or at least two are and they're at
@@ -45,6 +46,7 @@ type EmulatorPart struct {
 	Size    int64    `json:"size"`
 	Files   int64    `json:"files"`
 	Systems []string `json:"systems"` // the folders of the systems that use it (when Parts.UsesKnown)
+	Runs    []string `json:"runs"`    // those it's the default emulator of
 	Also    []string `json:"also"`    // what else the front-end has use it, by its name (a platform with its games in the emulator's folder)
 }
 
@@ -55,11 +57,22 @@ type ExtraPart struct {
 	Files  int64  `json:"files"`
 }
 
+// BiosPart is a BIOS file, or an emulator's folder in a BIOS folder, that comes with any of
+// the systems that use it.
+type BiosPart struct {
+	Path    string   `json:"path"` // as the share names it
+	Folder  bool     `json:"folder"`
+	Size    int64    `json:"size"` // a folder's, less the big folders in it (ExtraPart)
+	Files   int64    `json:"files"`
+	Systems []string `json:"systems"` // the folders of the systems that use it
+}
+
 // Parts is a build cut up by system.
 type Parts struct {
 	Systems   []SystemPart
 	Emulators []EmulatorPart
 	Extras    []ExtraPart // biggest first
+	Bios      []BiosPart  // what comes with the systems that use it (biosParts)
 	EmuDir    string      // the emulators folder ("" when there is none)
 	Base      string      // the front-end's folder ("LaunchBox", "RetroBat"; "" = the share's top)
 	Frontend  string      // LaunchBox, RetroBat, HyperSpin, Batocera; "" when not known
@@ -340,8 +353,14 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 					e.Systems = append(e.Systems, f)
 				}
 			}
-			e.Systems, e.Also = append([]string{}, e.Systems...), append([]string{}, fe.also[e.Folder]...)
+			for _, f := range fe.runs[e.Folder] {
+				if isSystem[f] {
+					e.Runs = append(e.Runs, f)
+				}
+			}
+			e.Systems, e.Runs, e.Also = append([]string{}, e.Systems...), append([]string{}, e.Runs...), append([]string{}, fe.also[e.Folder]...)
 			sort.Strings(e.Systems)
+			sort.Strings(e.Runs)
 			sort.Strings(e.Also)
 		}
 	}
@@ -404,6 +423,9 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		return nil, false, err
 	}
 	pt.Extras = ix.extras(pt, dirs, kids, visited)
+	if pt.Bios, err = ix.biosParts(pt, dirs, kids, visited); err != nil {
+		return nil, false, err
+	}
 	return pt, whole, nil
 }
 

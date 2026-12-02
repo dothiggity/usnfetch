@@ -128,11 +128,79 @@ func TestPickSystems(t *testing.T) {
 		}
 	}
 
-	// everything picked: the whole share
+	// everything picked: the whole share (RetroBat's BIOS: TestPickSystemsBios)
 	all, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis", "LaunchBox/Games/Sony Playstation"},
 		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"}, []string{"Collection"})
 	if err != nil || all.sel != nil || all.count != int64(len(files)) {
 		t.Errorf("all of it: %v, %d files, %v", all.sel, all.count, err)
 	}
 
+}
+
+// A RetroBat build's BIOS files come with the systems that use them: the PS1 BIOS with
+// PlayStation, the Neo Geo BIOS and MAME's folder with MAME and Neo Geo, PCSX2's with PS2;
+// what it can't tell of (a note, the MSX machines) with any pick. A big folder ticked in a
+// BIOS folder (PCSX2's texture packs) comes with that folder's BIOS.
+func TestPickSystemsBios(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f0-2.usnindex")
+	b, err := share.NewBuilder(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []string{
+		"RetroBat/retrobat.exe", "RetroBat/roms/psx/Pixel Harbor (USA).chd", "RetroBat/roms/mame/rallyx.zip",
+		"RetroBat/roms/neogeo/kof98.zip", "RetroBat/roms/ps2/Cloud Pilot (USA).iso",
+		"RetroBat/bios/scph5501.bin", "RetroBat/bios/neogeo.zip", "RetroBat/bios/readme.txt", "RetroBat/bios/Machines/MSX/config.ini",
+		"RetroBat/bios/mame/samples/rallyx.zip", "RetroBat/bios/pcsx2/bios/scph39001.bin", "RetroBat/bios/pcsx2/textures/SLUS-00001/a.dds",
+	}
+	sizeOf := func(f string) int64 {
+		if strings.Contains(f, "/textures/") {
+			return 30e9
+		}
+		return 1000
+	}
+	d := &share.Doc{SegSize: 100}
+	for i, f := range files {
+		d.Files = append(d.Files, share.FileRec{FileID: string(rune('a' + i)), Path: f, Size: sizeOf(f), Segments: []int64{int64(i)}})
+	}
+	if err := b.ApplyDoc(d, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	ix, err := share.OpenIndex(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if err := ix.EnsureTree(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		systems, extras []string
+		want            string // the BIOS folder's files that come
+	}{
+		{[]string{"RetroBat/roms/psx"}, nil, "Machines/MSX/config.ini readme.txt scph5501.bin"},
+		{[]string{"RetroBat/roms/mame"}, nil, "Machines/MSX/config.ini mame/samples/rallyx.zip neogeo.zip readme.txt"},
+		{[]string{"RetroBat/roms/ps2"}, nil, "Machines/MSX/config.ini pcsx2/bios/scph39001.bin readme.txt"},
+		{[]string{"RetroBat/roms/psx"}, []string{"RetroBat/bios/pcsx2/textures"},
+			"Machines/MSX/config.ini pcsx2/bios/scph39001.bin pcsx2/textures/SLUS-00001/a.dds readme.txt scph5501.bin"},
+	} {
+		sel, err := pickSystems(ix, nil, c.systems, nil, c.extras)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := &app.Job{FileSel: sel.sel}
+		var got []string
+		for _, f := range files {
+			if b, ok := strings.CutPrefix(f, "RetroBat/bios/"); ok && j.Wants(f) {
+				got = append(got, b)
+			}
+		}
+		sort.Strings(got)
+		if strings.Join(got, " ") != c.want {
+			t.Errorf("%v %v: BIOS folder files\n  %s\nwant\n  %s", c.systems, c.extras, strings.Join(got, " "), c.want)
+		}
+	}
 }

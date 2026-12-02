@@ -77,6 +77,7 @@ type feInfo struct {
 	aliases map[string]string   // another name for a system -> its games folder
 	more    []System            // systems the folders alone don't show (no game counts yet)
 	uses    map[string][]string // an emulator's folder -> the games folders of the systems that use it; nil: not known
+	runs    map[string][]string // an emulator's folder -> the games folders of the systems it's the default of
 	also    map[string][]string // an emulator's folder -> what else uses it, by the front-end's names for them
 	whole   bool                // every file there was read (none failed)
 }
@@ -105,20 +106,20 @@ func frontendInfo(pt *Parts, t tree, read ReadFile) feInfo {
 		}
 		if len(pt.Emulators) > 0 {
 			if b := get(path.Join(pt.Base, "Data", "Emulators.xml"), 64<<20); b != nil {
-				fe.uses, fe.also = launchBoxUses(pt, fe.aliases, b)
+				fe.uses, fe.also, fe.runs = launchBoxUses(pt, fe.aliases, b)
 			}
 		}
 	case RetroBat:
 		if len(pt.Emulators) > 0 {
 			for _, p := range []string{"emulationstation/.emulationstation/es_systems.cfg", "system/templates/emulationstation/es_systems.cfg"} {
 				if b := get(path.Join(pt.Base, p), 16<<20); b != nil {
-					fe.uses = retroBatUses(pt, b)
+					fe.uses, fe.runs = retroBatUses(pt, b)
 					break
 				}
 			}
 		}
 	case HyperSpin:
-		fe.aliases, fe.more, fe.uses = hyperSpinSettings(pt, t, get)
+		fe.aliases, fe.more, fe.uses, fe.runs = hyperSpinSettings(pt, t, get)
 	}
 	fe.whole = !failed.Load()
 	return fe
@@ -219,8 +220,8 @@ func launchBoxAliases(pt *Parts, data []byte) map[string]string {
 // launchBoxUses: which systems use each emulator, from LaunchBox's Data/Emulators.xml (nil
 // if it lists none), and the platforms that aren't the build's systems using it, by name: a
 // platform whose games are in the emulator's folder ("Games are in Emulators ROM folder").
-// An emulator no platform uses has neither.
-func launchBoxUses(pt *Parts, aliases map[string]string, data []byte) (uses, also map[string][]string) {
+// An emulator no platform uses has neither. runs: the systems it's the default emulator of.
+func launchBoxUses(pt *Parts, aliases map[string]string, data []byte) (uses, also, runs map[string][]string) {
 	type emulator struct {
 		ID              string `xml:"ID"`
 		ApplicationPath string `xml:"ApplicationPath"`
@@ -228,9 +229,11 @@ func launchBoxUses(pt *Parts, aliases map[string]string, data []byte) (uses, als
 	type platform struct {
 		Emulator string `xml:"Emulator"`
 		Platform string `xml:"Platform"`
+		Default  string `xml:"Default"`
 	}
-	folderOf := map[string]string{} // an emulator's id -> its folder
-	usedBy := map[string][]string{} // an emulator's id -> platforms
+	folderOf := map[string]string{}    // an emulator's id -> its folder
+	usedBy := map[string][]string{}    // an emulator's id -> platforms
+	defaultOf := map[string][]string{} // an emulator's id -> the platforms it's the default of
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = false
 	for {
@@ -252,13 +255,16 @@ func launchBoxUses(pt *Parts, aliases map[string]string, data []byte) (uses, als
 			var p platform
 			if dec.DecodeElement(&p, &se) == nil && p.Emulator != "" && p.Platform != "" {
 				usedBy[p.Emulator] = append(usedBy[p.Emulator], p.Platform)
+				if strings.EqualFold(strings.TrimSpace(p.Default), "true") {
+					defaultOf[p.Emulator] = append(defaultOf[p.Emulator], p.Platform)
+				}
 			}
 		}
 	}
 	if len(folderOf) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	uses, also = map[string][]string{}, map[string][]string{}
+	uses, also, runs = map[string][]string{}, map[string][]string{}, map[string][]string{}
 	for id, platforms := range usedBy {
 		for _, pl := range platforms {
 			if sys := systemFor(pt, aliases, pl); sys != "" {
@@ -268,7 +274,12 @@ func launchBoxUses(pt *Parts, aliases map[string]string, data []byte) (uses, als
 			}
 		}
 	}
-	return uses, also
+	for id, platforms := range defaultOf {
+		for _, pl := range platforms {
+			addUse(runs, folderOf[id], systemFor(pt, aliases, pl))
+		}
+	}
+	return uses, also, runs
 }
 
 // esEmulator: RetroBat's names for emulators whose folder is named otherwise.
@@ -276,8 +287,9 @@ var esEmulator = map[string]string{"libretro": "retroarch", "mame64": "mame", "c
 
 // retroBatUses: which systems use each emulator, from RetroBat's es_systems.cfg (nil if it
 // lists no systems): each system's emulators by name, the emulator folder named so (or as
-// esEmulator says, or the name and a dash: "dolphin-emu").
-func retroBatUses(pt *Parts, data []byte) map[string][]string {
+// esEmulator says, or the name and a dash: "dolphin-emu"). runs: each system's default, the
+// first of its emulators the build has.
+func retroBatUses(pt *Parts, data []byte) (uses, runs map[string][]string) {
 	type system struct {
 		Name      string `xml:"name"`
 		Path      string `xml:"path"`
@@ -301,7 +313,6 @@ func retroBatUses(pt *Parts, data []byte) map[string][]string {
 		}
 		return ""
 	}
-	var uses map[string][]string
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = false
 	for {
@@ -318,7 +329,7 @@ func retroBatUses(pt *Parts, data []byte) map[string][]string {
 			continue
 		}
 		if uses == nil {
-			uses = map[string][]string{}
+			uses, runs = map[string][]string{}, map[string][]string{}
 		}
 		sys := ""
 		if p := path.Base(strings.ReplaceAll(strings.TrimSpace(s.Path), "\\", "/")); p != "" && p != "." {
@@ -327,25 +338,31 @@ func retroBatUses(pt *Parts, data []byte) map[string][]string {
 		if sys == "" {
 			sys = systemFor(pt, nil, s.Name)
 		}
+		first := true
 		for _, e := range s.Emulators {
-			addUse(uses, named(e.Name), sys)
+			f := named(e.Name)
+			addUse(uses, f, sys)
+			if f != "" && first {
+				addUse(runs, f, sys)
+				first = false
+			}
 		}
 	}
-	return uses
+	return uses, runs
 }
 
 // hyperSpinSettings: what RocketLauncher's settings say of a HyperSpin build's systems (all
 // nil without them). Each system HyperSpin lists (Databases) has a folder there, found in any
 // case (Settings/MAME for Arcade/Mame), whose Emulators.ini names:
-//   - its default emulator and any of its own, each found by its Emu_Path there or in Global
-//     Emulators.ini (uses);
+//   - its default emulator (runs) and any of its own, each found by its Emu_Path there or in
+//     Global Emulators.ini (uses);
 //   - where its games are (Rom_Path, from RocketLauncher's folder; several split by |). A
 //     system whose games are all one other's is another name for it (aliases: "Capcom
 //     Classics", a wheel of MAME's games). One whose games are in a single folder of no
 //     system that holds none, and isn't the emulators' or in the folders of every system's
 //     media and settings (a wheel of videos in Media), is a system the folders alone don't
 //     show (more: Windows 3.x games in Win3xO, Taito Type X's in RocketLauncher).
-func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (aliases map[string]string, more []System, uses map[string][]string) {
+func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (aliases map[string]string, more []System, uses, runs map[string][]string) {
 	var rl, settings string // RocketLauncher's folder, its settings
 	for _, p := range []string{path.Join(pt.Base, "RocketLauncher"), path.Join(parentOf(pt.Base), "RocketLauncher")} {
 		if s, ok := t.find(path.Join(p, "Settings")); ok {
@@ -354,7 +371,7 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 		}
 	}
 	if settings == "" {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	folderOf := map[string]string{} // a system's name, lower case -> its folder in the settings
 	for _, d := range t.children(settings) {
@@ -400,7 +417,7 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 	}
 	wg.Wait()
 	if global == nil && !anyMap(own) {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	// where each one's games are: a system's (by its name, or where they are), or a system of its own
@@ -438,6 +455,7 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 	}
 	aliases = map[string]string{}
 	gamesOf := make([]string, len(names)) // the games folder of the system each one is
+	wheel := make([]bool, len(names))     // another name for a system: its default isn't the system's
 	for i, n := range names {
 		if f, ok := sysOf[strings.ToLower(n)]; ok {
 			gamesOf[i] = f
@@ -463,7 +481,7 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 		case len(of) != 1:
 		case !of[""]:
 			for f := range of {
-				aliases[n], gamesOf[i] = f, f
+				aliases[n], gamesOf[i], wheel[i] = f, f, true
 			}
 		case len(at) == 1 && !slices.ContainsFunc(apart, func(a string) bool { return within(at[0], a) }):
 			sy := System{Name: SystemName(n), Folder: at[0], Alias: n}
@@ -473,10 +491,10 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 		}
 	}
 	if len(pt.Emulators) == 0 {
-		return aliases, more, nil
+		return aliases, more, nil, nil
 	}
 
-	uses = map[string][]string{}
+	uses, runs = map[string][]string{}, map[string][]string{}
 	for i, secs := range own {
 		if gamesOf[i] == "" {
 			continue
@@ -500,9 +518,12 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 				f = emulatorFolder(pt, e)
 			}
 			addUse(uses, f, gamesOf[i])
+			if !wheel[i] && e == strings.ToLower(secs["roms"]["default_emulator"]) {
+				addUse(runs, f, gamesOf[i])
+			}
 		}
 	}
-	return aliases, more, uses
+	return aliases, more, uses, runs
 }
 
 func anyMap(ms []map[string]map[string]string) bool {
