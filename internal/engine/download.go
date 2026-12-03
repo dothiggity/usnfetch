@@ -116,17 +116,25 @@ func (b *Bitmap) FlushAfter(sync func() error) error {
 	_ = binary.Write(&buf, binary.LittleEndian, uint64(b.count))
 	buf.Write(data)
 	tmp := b.path + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
+	err := func() error {
+		f, err := os.Create(tmp)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(buf.Bytes()); err != nil {
+			f.Close()
+			return err
+		}
+		_ = f.Sync()
 		f.Close()
-		return err
+		return os.Rename(tmp, b.path)
+	}()
+	if err != nil { // not on disk: the next flush writes it
+		b.mu.Lock()
+		b.dirty = true
+		b.mu.Unlock()
 	}
-	_ = f.Sync()
-	f.Close()
-	return os.Rename(tmp, b.path)
+	return err
 }
 
 // ---- progress ------------------------------------------------------------------
@@ -547,21 +555,25 @@ func (e *Engine) Run() Result {
 	e.logf("file: %s  %.2f GiB  %d segments x %d B", p.File.Path, float64(total)/(1<<30), n, p.Index.SegmentSize)
 	e.phase.Store("preallocating")
 	t0 := time.Now()
-	f, fresh, err := preallocate(e.Out, total, e.logf)
 	res := Result{File: p.File.Path, Out: e.Out, Size: total, Segments: n, Failed: map[int64]string{}, Missing: []int64{}}
+	if !wholeSize(e.Out, total) && e.bitmap.Done() > 0 {
+		e.logf("resume: the file was gone or not its full size, so it starts again")
+		e.bitmap.Reset()
+	}
+	// the checkpoint is on disk for as long as the file is unfinished, from before the file is
+	// made: a file without one beside it is a finished file (the job's "already on disk"
+	// check), so one that couldn't be made or written must never be left without it
+	if err := e.bitmap.Save(); err != nil {
+		res.Failed[-1] = "writing its checkpoint: " + err.Error()
+		return res
+	}
+	f, _, err := preallocate(e.Out, total, e.logf)
 	if err != nil {
 		res.Failed[-1] = err.Error()
 		return res
 	}
 	defer f.Close()
 	e.logf("preallocated %.2f GiB sparse file in %.1fs: %s", float64(total)/(1<<30), time.Since(t0).Seconds(), e.Out)
-	if fresh && e.bitmap.Done() > 0 {
-		e.logf("resume: the file was gone or not its full size, so it starts again")
-		e.bitmap.Reset()
-	}
-	// the checkpoint is on disk for as long as the file is unfinished: a full-size file
-	// without one beside it is a finished file (the job's "already on disk" check)
-	_ = e.bitmap.Save()
 	done0 := e.bitmap.Done()
 	var doneBytes int64
 	if done0 > 0 {
@@ -629,10 +641,23 @@ func (e *Engine) Run() Result {
 		ok := err == nil && sum == lower(p.File.SHA256)
 		res.SHA256OK, res.SHA256 = &ok, sum
 	}
-	if res.Complete && len(res.Missing) == 0 && len(res.Failed) == 0 {
+	switch {
+	case res.SHA256OK != nil && !*res.SHA256OK:
+		// every segment is in but the file is wrong: it downloads again next time, and keeps a
+		// checkpoint meanwhile so it isn't taken for a finished file
+		e.bitmap.Reset()
+		_ = e.bitmap.Save()
+	case res.Complete && len(res.Missing) == 0 && len(res.Failed) == 0:
 		_ = os.Remove(e.bitmap.path)
 	}
 	return res
+}
+
+// wholeSize: path is there at its full size (or isn't a regular file), so what's in it is
+// kept; anything else starts again (preallocate's fresh).
+func wholeSize(path string, total int64) bool {
+	st, err := os.Stat(path)
+	return err == nil && (!st.Mode().IsRegular() || st.Size() == total)
 }
 
 func fileSHA256(f *os.File) (string, error) {
@@ -692,6 +717,9 @@ func preallocate(path string, total int64, logf func(string, ...any)) (f *os.Fil
 	}
 	if err := f.Truncate(total); err != nil {
 		f.Close()
+		if !exists { // made here: not left behind empty
+			_ = os.Remove(path)
+		}
 		return nil, false, err
 	}
 	return f, true, nil

@@ -66,7 +66,9 @@ const runKey = `Software\Microsoft\Windows\CurrentVersion\Run`
 func autostartCommand(o serveOpts) string {
 	exe, _ := os.Executable()
 	parts := []string{syscall.EscapeArg(exe), "tray", "--no-browser"}
-	if o.dataFrom == "flag" { // otherwise it finds the folder the same way at sign-in
+	// --data, or USNFETCH_DATA (perhaps set only in the window or script it was started
+	// from): the folder is named. Otherwise it finds it the same way at sign-in.
+	if o.dataFrom == "flag" || o.dataFrom == "env" {
 		parts = append(parts, "--data", syscall.EscapeArg(o.data))
 	}
 	if o.dev != "" {

@@ -1532,6 +1532,9 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	// copyTo: a finished file's copies; the ones that couldn't be copied
 	copyTo := func(src share.FileEntry, dsts []share.FileEntry) (failed []share.FileEntry) {
 		for _, d := range dsts {
+			if j.cancel.Load() { // stopping: the rest wait for the next run
+				break
+			}
 			if err := copyFile(outPath(src), outPath(d)); err != nil {
 				jlog(fmt.Sprintf("copying %s to %s: %v (downloading it instead)", src.Path, d.Path, err))
 				failed = append(failed, d)
@@ -1546,7 +1549,12 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	if len(finished) > 0 {      // content already downloaded in an earlier run
 		left := fetch[:0]
 		for _, f := range fetch {
-			if src, ok := finished[content(f)]; ok {
+			// only from a file still the share's size: one changed since (kept as it is) isn't
+			// the share's content any more
+			if src, ok := finished[content(f)]; ok && !j.cancel.Load() && sizeIs(outPath(src), src.Size) {
+				j.mu.Lock()
+				j.current = "copying " + filepath.Base(outPath(f))
+				j.mu.Unlock()
 				again = append(again, copyTo(src, append([]share.FileEntry{f}, copies[f.Path]...))...)
 				continue
 			}
@@ -1559,9 +1567,10 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	var mu sync.Mutex   // bads, results, segN, gaveUp, again
 	var wg sync.WaitGroup
 	one := func(f share.FileEntry, out, rel string, w int, release func()) {
-		fail := func(why string) {
+		fail := func(why string) { // it can't be planned: its copies may download from their own articles
 			mu.Lock()
 			bads = append(bads, bad{rel, why})
+			again = append(again, copies[f.Path]...)
 			mu.Unlock()
 		}
 		plan, err := ix.Plan(f)
@@ -1664,6 +1673,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	for _, f := range whole {
 		if m.Store.IsDone(j.ID, f.Path) {
 			j.addBytes(f.Size)
+			started++ // "file X of Y" counts them, as it does the others done before
 		} else {
 			packedLeft = append(packedLeft, f)
 		}

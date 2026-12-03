@@ -67,6 +67,9 @@ func biosUsers(system, file string) func(name string) bool {
 	}
 	return func(name string) bool {
 		n := strings.ToLower(name)
+		if i := strings.Index(n, " ("); i > 0 && strings.HasSuffix(n, ")") && !set[n] { // "PlayStation (translations)": PlayStation's
+			n = n[:i]
+		}
 		return set[n] || family != "" && (strings.HasPrefix(n, family) || family == "amiga" && strings.Contains(n, "cdtv"))
 	}
 }
@@ -85,6 +88,10 @@ func (ix *Index) biosParts(pt *Parts, dirs []tdir, kids map[int64][]int, visited
 	if pt.EmuDir != "" {
 		taken = append(taken, pt.EmuDir)
 	}
+	var extras []string // what's in a big folder offered as a tick of its own goes with that tick
+	for _, x := range pt.Extras {
+		extras = append(extras, x.Folder)
+	}
 	in := func(p string, l []string) bool {
 		return slices.ContainsFunc(l, func(a string) bool { return within(p, a) })
 	}
@@ -101,7 +108,7 @@ func (ix *Index) biosParts(pt *Parts, dirs []tdir, kids map[int64][]int, visited
 	var out []BiosPart
 	for _, i := range visited {
 		d := dirs[i]
-		if d.did == 0 || !biosFolder(d.path) || in(d.path, taken) {
+		if d.did == 0 || !biosFolder(d.path) || in(d.path, taken) || in(d.path, extras) {
 			continue
 		}
 		inner := false // in another BIOS folder (PCSX2's own, in bios/pcsx2): that one's
@@ -113,7 +120,7 @@ func (ix *Index) biosParts(pt *Parts, dirs []tdir, kids map[int64][]int, visited
 		}
 		for _, k := range kids[d.did] {
 			sub := dirs[k]
-			if in(sub.path, taken) || slices.ContainsFunc(taken, func(a string) bool { return within(a, sub.path) }) {
+			if in(sub.path, taken) || in(sub.path, extras) || slices.ContainsFunc(taken, func(a string) bool { return within(a, sub.path) }) {
 				continue
 			}
 			sys := users(systemIn("", sub.name), "")

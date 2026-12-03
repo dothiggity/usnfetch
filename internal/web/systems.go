@@ -147,7 +147,9 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 		switch {
 		case !b.Folder:
 			skipFile[b.Path] = true
-		case !slices.ContainsFunc(pt.Extras, func(x share.ExtraPart) bool { return wantExtra[x.Folder] && strings.HasPrefix(x.Folder, b.Path+"/") }):
+		case !slices.ContainsFunc(pt.Extras, func(x share.ExtraPart) bool {
+			return wantExtra[x.Folder] && (x.Folder == b.Path || strings.HasPrefix(x.Folder, b.Path+"/"))
+		}):
 			skipDir[b.Path] = true // (not when a big folder in it is ticked: PCSX2's texture packs)
 		}
 	}

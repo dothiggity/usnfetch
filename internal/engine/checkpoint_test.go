@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,5 +123,52 @@ func TestFlushAfterSync(t *testing.T) {
 	}
 	if LoadBitmap(cp, 10, "id").IsDone(3) {
 		t.Fatal("checkpoint marked 3 done although the sync failed")
+	}
+}
+
+// testEngine: an engine for a file of no segments (nothing to fetch), so Run goes straight
+// from making the file to checking it.
+func testEngine(out string, size int64, sum string) *Engine {
+	plan := &share.Plan{Index: &share.Index{SegmentSize: 1 << 20}, File: share.FileEntry{Path: "x.bin", Size: size, SHA256: sum}}
+	e := &Engine{Plan: plan, Out: out, Pool: NewPool(&AccountSet{}), Verify: true, stop: make(chan struct{}),
+		failed: map[int64]string{}, odd: map[int64]int{}}
+	e.bitmap = LoadBitmap(out+".usnfetch", 0, "id")
+	return e
+}
+
+// A file that couldn't be made at its size isn't left behind without a checkpoint: the job's
+// "already on disk" check would take it for a finished file someone changed, and keep it.
+func TestRunCheckpointBeforeFile(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "x.bin")
+	res := testEngine(out, 1<<62, "").Run() // no filesystem makes a 4 EiB file
+	if len(res.Failed) == 0 {
+		t.Fatal("a 4 EiB file was made")
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("the file it couldn't make was left behind")
+	}
+	if _, err := os.Stat(out + ".usnfetch"); err != nil {
+		t.Fatalf("no checkpoint: %v", err)
+	}
+}
+
+// A file that fails its SHA-256 keeps a checkpoint (it downloads again next time); one that
+// passes doesn't.
+func TestRunShaMismatchKeepsCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	zeros := "01d448afd928065458cf670b60f5a594d735af0172c8d67f22a81680132681ca" // SHA-256 of 10 zero bytes
+	bad := filepath.Join(dir, "bad.bin")
+	if res := testEngine(bad, 10, strings.Repeat("0", 64)).Run(); res.SHA256OK == nil || *res.SHA256OK {
+		t.Fatalf("wrong SHA-256 passed: %+v", res)
+	}
+	if _, err := os.Stat(bad + ".usnfetch"); err != nil {
+		t.Fatalf("a file that failed its SHA-256 has no checkpoint, so it would count as finished: %v", err)
+	}
+	good := filepath.Join(dir, "good.bin")
+	if res := testEngine(good, 10, zeros).Run(); res.SHA256OK == nil || !*res.SHA256OK {
+		t.Fatalf("right SHA-256 failed: %+v", res)
+	}
+	if _, err := os.Stat(good + ".usnfetch"); err == nil {
+		t.Fatal("a finished file kept its checkpoint")
 	}
 }

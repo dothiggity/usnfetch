@@ -449,6 +449,9 @@ func hyperSpinSettings(pt *Parts, t tree, get func(string, int64) []byte) (alias
 	}
 	var apart []string // the emulators, and the folders of every system's media and settings: no system's games
 	for _, p := range []string{pt.EmuDir, path.Join(pt.Base, "Media"), path.Join(pt.Base, "Databases"), path.Join(rl, "Media"), settings} {
+		if p == "" { // no emulators folder: not the whole share
+			continue
+		}
 		if f, ok := t.find(p); ok {
 			apart = append(apart, f)
 		}

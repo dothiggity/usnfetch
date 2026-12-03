@@ -135,7 +135,22 @@ func TestPickSystems(t *testing.T) {
 	if err != nil || all.sel != nil || all.count != int64(len(files)) {
 		t.Errorf("all of it: %v, %d files, %v", all.sel, all.count, err)
 	}
-
+	// with one copy per game the games are narrowed; LaunchBox, its game lists, the art, the
+	// emulators and the collection all still come
+	one, _, _, err := testServer(t).onePerGame(ix, all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j = &app.Job{FileSel: one.sel}
+	for _, f := range []string{"LaunchBox/LaunchBox.exe", "LaunchBox/Data/Platforms/Nintendo 64.xml", "LaunchBox/Images/Sega Genesis/Box - Front/Echo Lagoon.png",
+		"LaunchBox/Emulators/RetroArch/retroarch.exe", "Collection/Games/Speed Gremlin/game.exe", "LaunchBox/Games/Nintendo 64/Turbo Badger (USA).z64"} {
+		if !j.Wants(f) {
+			t.Errorf("one copy per game of the whole build left out %s", f)
+		}
+	}
+	if one.count != int64(len(files)) { // a copy of each game already
+		t.Errorf("one copy per game of the whole build: %d files, want %d", one.count, len(files))
+	}
 }
 
 // A RetroBat build's BIOS files come with the systems that use them: the PS1 BIOS with

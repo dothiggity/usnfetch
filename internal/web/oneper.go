@@ -30,7 +30,7 @@ func systemsIn(ix *share.Index, sel *selection) ([]share.System, error) {
 
 // onePerGame narrows sel: each system folder it takes whole becomes the files of each game's
 // best release, and what in it isn't a game (artwork, game lists); the rest of it (other
-// folders, single files) stays as it was. games: how many
+// folders, single files, what's beside the system folders) stays as it was. games: how many
 // games, left: the files left out.
 func (s *Server) onePerGame(ix *share.Index, sel *selection) (out *selection, games, left int, err error) {
 	systems, err := systemsIn(ix, sel)
@@ -66,19 +66,55 @@ func (s *Server) onePerGame(ix *share.Index, sel *selection) (out *selection, ga
 			out.size += g.Size
 		}
 	}
-	// what else was selected: folders that aren't (or don't hold) a system folder taken above
-	for _, f := range sel.folders {
-		if f == "" || covered[f] {
-			continue
-		}
-		holds := false
+	// what else was selected: folders that aren't (or don't hold) a system folder taken above,
+	// and what's beside the system folders in one that holds them (the whole build: the
+	// front-end, its emulators, BIOS files)
+	holds := func(f string) bool {
 		for c := range covered {
-			if strings.HasPrefix(c, f+"/") {
-				holds = true
+			if f == "" || strings.HasPrefix(c, f+"/") {
+				return true
 			}
 		}
-		if holds {
-			continue // e.g. "roms": its systems are taken game by game; its other files stay out
+		return false
+	}
+	var besides func(f string) error
+	besides = func(f string) error {
+		_, folders, files, err := ix.ListDir(f, 0, -1, share.SortName)
+		if err != nil {
+			return err
+		}
+		for _, d := range folders {
+			switch {
+			case covered[d.Path]:
+			case holds(d.Path):
+				if err := besides(d.Path); err != nil {
+					return err
+				}
+			default:
+				prefixes = append(prefixes, d.Path+"/")
+				out.folders = append(out.folders, d.Path)
+				out.count += d.Count
+				out.size += d.Size
+			}
+		}
+		for _, fe := range files {
+			if _, have := exact[slash(fe.Path)]; !have {
+				exact[slash(fe.Path)] = fe.Path
+				out.count++
+				out.size += fe.Size
+			}
+		}
+		return nil
+	}
+	for _, f := range sel.folders {
+		if covered[f] {
+			continue
+		}
+		if holds(f) {
+			if err := besides(f); err != nil {
+				return nil, 0, 0, err
+			}
+			continue
 		}
 		if d, _ := ix.Dir(f); d != nil {
 			prefixes = append(prefixes, d.Path+"/")

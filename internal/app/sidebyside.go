@@ -87,6 +87,12 @@ func (r *sideBySide) remove(e *engine.Engine) {
 	r.mu.Unlock()
 }
 
+// sizeIs: path is a file of that size.
+func sizeIs(path string, size int64) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular() && st.Size() == size
+}
+
 // copyFile copies a finished file to another place in the job (the same content under
 // another name: it's downloaded once), through a temporary file, so a copy cut short is
 // never taken for a finished one. A checkpoint left there by an earlier try goes.

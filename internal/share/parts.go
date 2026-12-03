@@ -280,7 +280,7 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	// the emulators folder: beside the games or above them, not in a system's (the largest, if more)
 	emu := -1
 	for i, d := range dirs {
-		if d.did != 0 && strings.EqualFold(d.name, "emulators") && within(gamesAt, parentOf(d.path)) && !inHome(d.path) &&
+		if d.did != 0 && strings.EqualFold(d.name, "emulators") && within(gamesAt, parentOf(d.path)) && !within(gamesAt, d.path) && !inHome(d.path) &&
 			(emu < 0 || d.size > dirs[emu].size) {
 			emu = i
 		}
@@ -603,7 +603,8 @@ func (ix *Index) bigBios(dirs []tdir, kids map[int64][]int, i int) []int {
 }
 
 // holdsBios: folder i, its folders of at least bigBiosLeast left out, might hold BIOS files.
-// It has at most biosMaxSub files (more is something else: PCSX2's texture packs), and one
+// It has at most biosMaxSub files (more is something else, PCSX2's texture packs, unless a
+// BIOS known by its name is in it), and one
 // of them is a BIOS known by its name, or one could be a BIOS (not notes, pictures or
 // settings, and under 1 GB) and most of the folder isn't files of 1 GB and up (Mupen64Plus's
 // texture packs, a few of them small). When it can't tell, yes.
@@ -616,9 +617,9 @@ func (ix *Index) holdsBios(dirs []tdir, kids map[int64][]int, i int) bool {
 			n -= dirs[k].count
 		}
 	}
-	if n > biosMaxSub {
-		return false
-	}
+	// too many files to go by how they look: only a BIOS known by its name says yes (PCSX2's
+	// folder: its BIOS beside texture packs and covers)
+	byName := n > biosMaxSub
 	var maybe bool
 	var all, bulk int64 // bytes, and bytes in files of 1 GB and up
 	queue := []int{i}
@@ -639,6 +640,9 @@ func (ix *Index) holdsBios(dirs []tdir, kids map[int64][]int, i int) bool {
 				rows.Close()
 				return true
 			}
+			if byName {
+				continue
+			}
 			all += size.Int64
 			if size.Int64 >= 1e9 {
 				bulk += size.Int64
@@ -653,5 +657,5 @@ func (ix *Index) holdsBios(dirs []tdir, kids map[int64][]int, i int) bool {
 			}
 		}
 	}
-	return maybe && bulk*10 < all*9
+	return !byName && maybe && bulk*10 < all*9
 }

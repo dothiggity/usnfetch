@@ -1376,7 +1376,13 @@ async function reviewDownload(s, sel, done, more = {}) {
   // one copy per game: as it was last time for this share (a pick with one more system keeps it)
   const oneKey = "oneper." + s.id;
   let one = !!store.get(oneKey, false);
-  const plan = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } });
+  let plan;
+  try { plan = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); }
+  catch (e) {   // one copy per game leaves nothing of this (no games in your regions): all of it, and the box to choose again
+    if (!one || e.code !== "empty") throw e;
+    one = false;
+    plan = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: false } });
+  }
   let mode = plan.extract_default;
   const name = h("input", { class: "input", value: plan.name });
   const dest = h("div", { class: "dest mono" });
@@ -1417,7 +1423,10 @@ async function reviewDownload(s, sel, done, more = {}) {
     haveLine.textContent = " · checking…";
     let r;
     try { r = await api(`/shares/${s.id}/ondisk`, { body: { ...(sel || {}), name: name.value.trim(), one_per_game: one } }); }
-    catch (e) { haveLine.textContent = ""; return; }
+    catch (e) {   // not known: nothing counts as there (the job finds out for itself)
+      if (seq === haveSeq) { haveLine.textContent = ""; allThere = false; haveBytes = 0; haveFiles = 0; showQueue(); }
+      return;
+    }
     if (seq !== haveSeq) return;
     allThere = false; haveBytes = 0; haveFiles = 0;
     if (!r.counted) { haveLine.textContent = " · not counted for a selection this large"; haveChoices.classList.remove("hidden"); showQueue(); return; }
@@ -1431,7 +1440,9 @@ async function reviewDownload(s, sel, done, more = {}) {
         (r.partial ? `, ${r.partial.toLocaleString()} partly downloaded (those carry on)` : "") + ` · about ${fmtBytes(Math.max(0, plan.size - r.bytes))} left to download`;
     showQueue();
   }
-  const recount = () => { clearTimeout(haveTimer); haveTimer = setTimeout(countHave, 400); };
+  // (until it's counted again, nothing counts as there: a Queue meanwhile doesn't say what an
+  // older count found)
+  const recount = () => { clearTimeout(haveTimer); haveSeq++; haveBytes = 0; haveFiles = 0; allThere = false; haveTimer = setTimeout(countHave, 400); };
   name.oninput = () => { showDest(); recount(); }; showDest(); countHave();
   const a = plan.archives;
   const found = [a.single ? `${a.single.toLocaleString()} single .zip/.7z` : null, a.rar ? `${a.rar.toLocaleString()} RAR` : null,
@@ -1494,8 +1505,8 @@ async function reviewDownload(s, sel, done, more = {}) {
   // one copy per game: when the selection takes whole system folders, each game's best release only
   const filesV = h("div", { class: "v" }, plan.files.toLocaleString()), sizeV = h("div", { class: "v" }, fmtBytes(plan.size));
   // with what's there skipped: what it adds (a pick with one more system), the whole of it beside
-  function showFacts() {
-    const add = existing === "skip" && haveFiles > 0;
+  function showFacts() {   // (into a library: counted against the download folder, so not said)
+    const add = existing === "skip" && haveFiles > 0 && !lib;
     put(filesV, add ? [Math.max(0, plan.files - haveFiles).toLocaleString(), h("span", { class: "faint small" }, ` new of ${plan.files.toLocaleString()}`)] : plan.files.toLocaleString());
     put(sizeV, add ? [fmtBytes(Math.max(0, plan.size - haveBytes)), h("span", { class: "faint small" }, ` of ${fmtBytes(plan.size)}`)] : fmtBytes(plan.size));
   }
@@ -1505,13 +1516,17 @@ async function reviewDownload(s, sel, done, more = {}) {
   const oneBox = plan.one_can ? h("label", { class: "check", title: "Of each game's regions, revisions and betas, only the best release (with all its discs)" +
       (plan.regions_only ? `. Games released in none of ${regions} are left out.` : "") },
     h("input", { type: "checkbox", checked: one, onchange: async (ev) => {
-      one = ev.target.checked;
-      store.set(oneKey, one);
+      const want = ev.target.checked;
       let r;
       ev.target.disabled = true;
-      put(oneNote, " · ", h("span", { class: "spin" }), one ? " finding the best copy of each game…" : " counting it all again…");
-      try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: one } }); } catch (e) { oneNote.textContent = ""; fail(e); return; } finally { ev.target.disabled = false; }
-      plan.files = r.files; plan.size = r.size;
+      put(oneNote, " · ", h("span", { class: "spin" }), want ? " finding the best copy of each game…" : " counting it all again…");
+      try { r = await api(`/shares/${s.id}/plan`, { body: { ...(sel || {}), one_per_game: want } }); }
+      catch (e) { ev.target.checked = one; oneNote.textContent = oneWords(plan); fail(e); return; }   // as it was
+      finally { ev.target.disabled = false; }
+      one = want;
+      store.set(oneKey, one);
+      plan.files = r.files; plan.size = r.size; plan.one = r.one;
+      haveBytes = 0; haveFiles = 0; allThere = false;   // counted again for this
       showFacts();
       oneNote.textContent = oneWords(r);
       countHave();
@@ -1521,6 +1536,7 @@ async function reviewDownload(s, sel, done, more = {}) {
   async function showTarget() {
     folderPart.classList.toggle("hidden", !!lib); libPart.classList.toggle("hidden", !lib);
     inst = null;
+    showFacts();
     if (queueBtn) queueBtn.disabled = !!lib;
     if (!lib) { freeV.textContent = plan.free != null ? fmtBytes(plan.free) : "—"; showQueue(); return; }
     put(libPart, h("div", { class: "muted" }, h("span", { class: "spin" }), " Working out where it all goes…"));
@@ -1655,7 +1671,10 @@ async function pickSystemsDialog(s) {
     store.set("pick." + s.id, { systems: [...picked], emulators: [...emuOn], extras_on: [...extraOn],
       emu_auto: Object.fromEntries([...auto].map(([e, l]) => [e, [...l]])) });
   }
+  let reviewing = false;   // (the dialog's button comes back on as soon as run returns)
   function review() {
+    if (reviewing) return;
+    reviewing = true;
     const on = extras.filter((x) => extraOn.has(x.folder));
     const sel = { systems: [...picked], emulators: [...emuOn], extras: on.map((x) => x.folder) };
     const items = [...picked].map((f) => [byFolder[f].name, { folder: true, size: byFolder[f].size, count: byFolder[f].files }])
@@ -1665,7 +1684,8 @@ async function pickSystemsDialog(s) {
       .concat([[`${base || "The build"} itself and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
     go.disabled = true;
     put(go, h("span", { class: "spin" }), " Working out the files…");
-    reviewDownload(s, sel, () => close(), { picked: items }).catch(fail).finally(() => { go.textContent = "Review & download…"; go.disabled = !picked.size; });
+    reviewDownload(s, sel, () => close(), { picked: items }).catch(fail).finally(() => { reviewing = false; go.textContent = "Review & download…"; go.disabled = !picked.size; });
+    setTimeout(() => { if (reviewing) go.disabled = true; });   // after modal() turns it back on
   }
   drawSystems(); drawEmus(); drawExtras();
   put(box,
