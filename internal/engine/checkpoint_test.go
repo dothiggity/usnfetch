@@ -172,3 +172,46 @@ func TestRunShaMismatchKeepsCheckpoint(t *testing.T) {
 		t.Fatal("a finished file kept its checkpoint")
 	}
 }
+
+// A quiet engine (one of a job's thousands of small files) logs nothing when all goes well,
+// and names the file in what it does log; one that isn't says what it's doing.
+func TestRunQuiet(t *testing.T) {
+	dir := t.TempDir()
+	var lines []string
+	e := testEngine(filepath.Join(dir, "quiet.bin"), 10, "")
+	e.Log, e.Quiet = func(s string) { lines = append(lines, s) }, true
+	if res := e.Run(); !res.Complete || len(res.Failed) > 0 {
+		t.Fatalf("result %+v", res)
+	}
+	if len(lines) > 0 {
+		t.Fatalf("a quiet file logged %q", lines)
+	}
+	e.logf("stopping: %s", "the disk is full")
+	if len(lines) != 1 || lines[0] != "x.bin: stopping: the disk is full" {
+		t.Fatalf("a quiet file's line: %q", lines)
+	}
+	lines = nil
+	e = testEngine(filepath.Join(dir, "loud.bin"), 10, "")
+	e.Log = func(s string) { lines = append(lines, s) }
+	e.Run()
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "file: x.bin") {
+		t.Fatalf("lines %q", lines)
+	}
+}
+
+// Save (before the file is made, and after a failed SHA-256) writes a checkpoint the next
+// run reads back.
+func TestSaveReadsBack(t *testing.T) {
+	cp := filepath.Join(t.TempDir(), "x.bin.usnfetch")
+	b := LoadBitmap(cp, 10, "id")
+	b.Mark(4)
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadBitmap(cp, 10, "id"); !got.IsDone(4) || got.Done() != 1 {
+		t.Fatalf("read back %d done", got.Done())
+	}
+	if _, err := os.Stat(cp + ".tmp"); err == nil {
+		t.Fatal("its temporary file was left behind")
+	}
+}

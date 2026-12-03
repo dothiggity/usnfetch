@@ -433,6 +433,7 @@ type Index struct {
 	dc          *dirCache   // folder paths for search (search.go), loaded on first use
 	sdb         *sql.DB     // read-only pool for search scans, opened with dc
 	tree        atomic.Bool // the folder tree is built (seen once: it never goes away)
+	uniform     sync.Map    // fid -> true: its layout worked out as LayoutUniform while open (settleLayout)
 	partsMu     sync.Mutex
 	parts       *Parts // SystemParts, worked out once (parts.go)
 	insideMu    sync.Mutex
@@ -502,8 +503,8 @@ func readMeta(db *sql.DB) (map[string]any, error) {
 	return meta, rows.Err()
 }
 
-// writer: the connection for the few writes (a file's layout when it's first fetched, the
-// folder tree when it's first built), opened when the first one comes. Until done is called
+// writer: the connection for the few writes (a file's offset table when it's first fetched,
+// the folder tree when it's first built), opened when the first one comes. Until done is called
 // it holds the read connection: a write waits for a read of this Index to finish (SQLite
 // would give up after busy_timeout, say while a long EachFile holds the file) and no read
 // starts meanwhile, as when both went through one connection. Don't read through ix.db
@@ -825,6 +826,9 @@ func (ix *Index) Plan(fe FileEntry) (*Plan, error) {
 	if !ix.HasPool {
 		return nil, ErrNoDownloadData
 	}
+	if _, ok := ix.uniform.Load(fe.FID); ok {
+		return &Plan{Index: ix, File: fe, Layout: LayoutUniform, Count: fe.SegCount}, nil
+	}
 	var layout sql.NullInt64
 	if err := ix.db.QueryRow("SELECT layout FROM files WHERE fid = ?", fe.FID).Scan(&layout); err != nil {
 		return nil, err
@@ -839,6 +843,10 @@ func (ix *Index) Plan(fe FileEntry) (*Plan, error) {
 	return &Plan{Index: ix, File: fe, Layout: l, Count: fe.SegCount}, nil
 }
 
+// settleLayout works out how a file's segments lie. A uniform one (every small file's) is
+// only remembered while the share is open: working it out again is one query, and writing it
+// cost a write to the index per file (with its syncs, holding every other file's plan up)
+// and unpacked an index Windows had compressed. A table one is written with its offsets.
 func (ix *Index) settleLayout(fe *FileEntry) (int, error) {
 	ss, n := ix.SegmentSize, fe.SegCount
 	var cnt, odd, tail int64
@@ -861,10 +869,12 @@ func (ix *Index) settleLayout(fe *FileEntry) (int, error) {
 		return 0, fmt.Errorf("%s: %d of %d pool indices are not primary entries", fe.Path, n-cnt, n)
 	}
 	tailExpect := fe.Size - ss*(n-1)
-	layout := LayoutTable
 	if n == 0 || (odd == 0 && fe.Size > 0 && tailExpect > 0 && tailExpect <= ss && (tail == 0 || tail == tailExpect)) {
-		layout = LayoutUniform
-	} else if err := ix.buildOffsets(fe); err != nil {
+		ix.uniform.Store(fe.FID, true)
+		return LayoutUniform, nil
+	}
+	layout := LayoutTable
+	if err := ix.buildOffsets(fe); err != nil {
 		return 0, err
 	}
 	w, done, err := ix.writer()

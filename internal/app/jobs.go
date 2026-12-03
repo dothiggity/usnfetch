@@ -1061,6 +1061,7 @@ func (m *Manager) run(j *Job) {
 			m.finish(j, "failed", fmt.Sprint(r))
 		}
 		if j.deleted {
+			_ = m.Store.ResetDone(j.ID) // what it finished after it was deleted (the last batch goes in as it stops)
 			m.dropIndex(j)
 			if j.removeFiles && j.OutDir != "" && j.Library == "" {
 				m.removeDir(j)
@@ -1396,10 +1397,13 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		}
 		return filepath.Join(j.OutDir, SafeRelPath(StripTop(f.Path, top)))
 	}
+	// what earlier runs finished, read once: a look-up per file took seconds for a job of
+	// 90,000 small files, and it's looked at four times before anything downloads
+	done := m.Store.DoneSet(j.ID)
 	// files already in place (an earlier download, a copy): checked, then counted as done
 	existing := map[string]bool{}
 	if j.Existing != ExistingRedownload {
-		n, changed, bytes, err := m.skipExisting(j, chosen, outPath, j.Existing == ExistingVerify, existing)
+		n, changed, bytes, err := m.skipExisting(j, chosen, outPath, j.Existing == ExistingVerify, done, existing)
 		if err != nil {
 			return "stopped", "stopped while checking files already on disk"
 		}
@@ -1423,7 +1427,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	// it fails now instead of when the disk is full.
 	var need int64
 	for _, f := range chosen {
-		if !m.Store.IsDone(j.ID, f.Path) {
+		if !done[f.Path] {
 			need += f.Size
 		}
 	}
@@ -1446,13 +1450,54 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 		}
 		m.Log("warning: " + msg + " (partial files already on disk, continuing)")
 	}
-	markDone := func(path string) {
-		if added, err := m.Store.MarkDone(j.ID, path); err == nil && added {
+	// finished files go into job_done a batch at a time, every second: a write each held up the
+	// connections' goroutines, and a job can have 90,000 small files. Ones that don't make it
+	// in (a crash) are found on disk next time, finished (no checkpoint beside them).
+	var doneMu sync.Mutex
+	var pending []string
+	flushDone := func() {
+		doneMu.Lock()
+		batch := pending
+		pending = nil
+		doneMu.Unlock()
+		if len(batch) == 0 {
+			return
+		}
+		if added, err := m.Store.MarkDoneMany(j.ID, batch); err == nil {
 			j.mu.Lock()
-			j.doneCount++
+			j.doneCount += added
 			j.mu.Unlock()
 		}
 	}
+	markDone := func(path string) {
+		doneMu.Lock()
+		pending = append(pending, path)
+		full := len(pending) >= 1000
+		doneMu.Unlock()
+		if full {
+			flushDone()
+		}
+	}
+	stopTick, ticked := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ticked)
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				flushDone()
+			case <-stopTick:
+				return
+			}
+		}
+	}()
+	allDone := sync.OnceFunc(func() { // before anything reads job_done for this run's files
+		close(stopTick)
+		<-ticked
+		flushDone()
+	})
+	defer allDone()
 	j.mu.Lock()
 	j.State = "downloading"
 	j.mu.Unlock()
@@ -1513,7 +1558,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	var fetch []share.FileEntry
 	for _, f := range segmented {
 		c := content(f)
-		if m.Store.IsDone(j.ID, f.Path) {
+		if done[f.Path] {
 			j.addBytes(f.Size)
 			if c != "" {
 				finished[c] = f
@@ -1584,6 +1629,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			return
 		}
 		eng.MissingRetries, eng.Verify, eng.MaxConns, eng.Tap, eng.Fetched = s.MissingRetries, s.Verify, w, run.stats, release
+		eng.Quiet = f.Size < 64<<20 // the job's log isn't three lines for every small file
 		run.add(eng)
 		res := eng.Run()
 		run.remove(eng)
@@ -1607,6 +1653,8 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 			switch {
 			case len(res.Missing) > 0:
 				why = fmt.Sprintf("%d segment(s) missing on every copy", len(res.Missing))
+			case res.Failed[-1] != "": // the file itself (its checkpoint, making it, writing it out)
+				why = res.Failed[-1]
 			case len(res.Failed) > 0:
 				why = fmt.Sprintf("%d segment(s) failed decrypt", len(res.Failed))
 			case res.SHA256OK != nil && !*res.SHA256OK:
@@ -1671,7 +1719,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	// once, with every wanted file in it
 	var packedLeft []share.FileEntry
 	for _, f := range whole {
-		if m.Store.IsDone(j.ID, f.Path) {
+		if done[f.Path] {
 			j.addBytes(f.Size)
 			started++ // "file X of Y" counts them, as it does the others done before
 		} else {
@@ -1786,6 +1834,7 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	if len(again) > 0 && !j.cancel.Load() && !gaveUp {
 		sideBySide(again)
 	}
+	allDone()
 	m.SaveState()
 	res := map[string]any{"files": results, "segmented_files": segN}
 	if packedRan {
@@ -1795,13 +1844,13 @@ func (m *Manager) download(j *Job, ix *share.Index, accts *engine.AccountSet) (s
 	j.Result = res
 	j.mu.Unlock()
 	if j.cancel.Load() {
-		done := 0
+		now, n := m.Store.DoneSet(j.ID), 0 // with this run's
 		for _, f := range chosen {
-			if m.Store.IsDone(j.ID, f.Path) {
-				done++
+			if now[f.Path] {
+				n++
 			}
 		}
-		return "stopped", fmt.Sprintf("stopped: %d/%d file(s) done (resumable)", done, len(chosen))
+		return "stopped", fmt.Sprintf("stopped: %d/%d file(s) done (resumable)", n, len(chosen))
 	}
 	if len(bads) > 0 {
 		return "failed", fmt.Sprintf("%d file(s) incomplete; %s: %s", len(bads), bads[0].name, bads[0].why)
@@ -1879,12 +1928,13 @@ const (
 )
 
 // skipExisting marks as done the chosen files already complete at their output path
-// (one directory listing per folder; verify also hashes them). existing gets their paths.
-func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(share.FileEntry) string, verify bool, existing map[string]bool) (n, changed int, bytes int64, err error) {
+// (one directory listing per folder; verify also hashes them). existing and done (what the
+// job finished before) get their paths.
+func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(share.FileEntry) string, verify bool, done, existing map[string]bool) (n, changed int, bytes int64, err error) {
 	byDir := map[string][]int{}
 	var dirs []string
 	for i, f := range chosen {
-		if m.Store.IsDone(j.ID, f.Path) {
+		if done[f.Path] {
 			continue
 		}
 		d := filepath.Dir(outPath(f))
@@ -1963,6 +2013,9 @@ func (m *Manager) skipExisting(j *Job, chosen []share.FileEntry, outPath func(sh
 		j.doneCount += added
 		j.current = ""
 		j.mu.Unlock()
+		for _, p := range paths {
+			done[p] = true
+		}
 	}
 	return len(paths), changed, bytes, nil
 }

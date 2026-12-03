@@ -79,12 +79,15 @@ func (b *Bitmap) Reset() {
 	b.mu.Unlock()
 }
 
-// Save writes the checkpoint now, whether or not anything changed.
+// Save writes the checkpoint now, whether or not anything changed. It isn't synced (a small
+// file had three syncs to wait for): it claims nothing that isn't on the disk already, so a
+// crash can only cost progress, and a checkpoint left unreadable starts the file again.
 func (b *Bitmap) Save() error {
 	b.mu.Lock()
-	b.dirty = true
+	data := append([]byte(nil), b.bits...)
+	b.dirty = false
 	b.mu.Unlock()
-	return b.Flush()
+	return b.write(data, false)
 }
 
 func (b *Bitmap) Flush() error { return b.FlushAfter(nil) }
@@ -109,12 +112,18 @@ func (b *Bitmap) FlushAfter(sync func() error) error {
 			return err
 		}
 	}
+	return b.write(data, true)
+}
+
+// write puts the checkpoint holding bits in place (synced first when durable); one not
+// written is written by the next flush.
+func (b *Bitmap) write(bits []byte, durable bool) error {
 	var buf bytes.Buffer
 	buf.Write(bitmapMagic)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(b.ident)))
 	buf.WriteString(b.ident)
 	_ = binary.Write(&buf, binary.LittleEndian, uint64(b.count))
-	buf.Write(data)
+	buf.Write(bits)
 	tmp := b.path + ".tmp"
 	err := func() error {
 		f, err := os.Create(tmp)
@@ -125,7 +134,9 @@ func (b *Bitmap) FlushAfter(sync func() error) error {
 			f.Close()
 			return err
 		}
-		_ = f.Sync()
+		if durable {
+			_ = f.Sync()
+		}
 		f.Close()
 		return os.Rename(tmp, b.path)
 	}()
@@ -301,6 +312,7 @@ type Engine struct {
 	MaxConns       int    // at most this many connections at once (0: as many as the accounts allow)
 	Tap            *Stats // several files at once: what this one brings in counts there too
 	Fetched        func() // called once its segments are all fetched (or it gave up), before the file is checked: its connections are free then
+	Quiet          bool   // log only what goes wrong, with the file's name (one of a job's thousands of small files)
 	bitmap         *Bitmap
 	aead           cipher.AEAD
 	stop           chan struct{}
@@ -346,9 +358,15 @@ func (e *Engine) stopped() bool {
 		return false
 	}
 }
+
+// logf logs a line; a quiet engine's say which file they're about.
 func (e *Engine) logf(f string, a ...any) {
 	if e.Log != nil {
-		e.Log(fmt.Sprintf(f, a...))
+		s := fmt.Sprintf(f, a...)
+		if e.Quiet {
+			s = e.Plan.File.Path + ": " + s
+		}
+		e.Log(s)
 	}
 }
 
@@ -533,6 +551,9 @@ func (e *Engine) runWorkers(f *os.File, n int, st *Stats) {
 		case <-flush.C:
 			_ = e.bitmap.FlushAfter(f.Sync)
 		case <-prog.C:
+			if e.Quiet {
+				continue
+			}
 			r := st.Rate()
 			eta := "--:--"
 			if r > 0 {
@@ -552,7 +573,9 @@ func (e *Engine) runWorkers(f *os.File, n int, st *Stats) {
 func (e *Engine) Run() Result {
 	p := e.Plan
 	total, n := p.File.Size, p.Count
-	e.logf("file: %s  %.2f GiB  %d segments x %d B", p.File.Path, float64(total)/(1<<30), n, p.Index.SegmentSize)
+	if !e.Quiet {
+		e.logf("file: %s  %.2f GiB  %d segments x %d B", p.File.Path, float64(total)/(1<<30), n, p.Index.SegmentSize)
+	}
 	e.phase.Store("preallocating")
 	t0 := time.Now()
 	res := Result{File: p.File.Path, Out: e.Out, Size: total, Segments: n, Failed: map[int64]string{}, Missing: []int64{}}
@@ -573,7 +596,9 @@ func (e *Engine) Run() Result {
 		return res
 	}
 	defer f.Close()
-	e.logf("preallocated %.2f GiB sparse file in %.1fs: %s", float64(total)/(1<<30), time.Since(t0).Seconds(), e.Out)
+	if !e.Quiet {
+		e.logf("preallocated %.2f GiB sparse file in %.1fs: %s", float64(total)/(1<<30), time.Since(t0).Seconds(), e.Out)
+	}
 	done0 := e.bitmap.Done()
 	var doneBytes int64
 	if done0 > 0 {
@@ -597,12 +622,14 @@ func (e *Engine) Run() Result {
 		}
 	}
 	e.phase.Store("downloading")
-	e.logf("started %d connection(s) (%s); %d segments to fetch", nconn, e.Pool.Accounts.Describe(), left)
+	if !e.Quiet {
+		e.logf("started %d connection(s) (%s); %d segments to fetch", nconn, e.Pool.Accounts.Describe(), left)
+	}
 	if nconn > 0 {
 		e.runWorkers(f, nconn, st)
 	}
-	_ = e.bitmap.FlushAfter(f.Sync)
 	for round := 1; len(e.missing) > 0 && round <= e.MissingRetries && !e.stopped(); round++ {
+		_ = e.bitmap.FlushAfter(f.Sync) // what's in is kept while it waits
 		idxs := uniq(e.missing)
 		e.missing = nil
 		wait := min(e.RetryWait*time.Duration(round), 300*time.Second)
@@ -619,9 +646,10 @@ func (e *Engine) Run() Result {
 		e.phase.Store("retrying missing")
 		e.queue.put(idxs...)
 		e.runWorkers(f, min(8, len(idxs)), st)
-		_ = e.bitmap.FlushAfter(f.Sync)
 	}
-	if e.Fetched != nil { // reading a big file back for its SHA-256 takes a minute: the connections can go to the next files meanwhile
+	// the connections can go to the next files now: what's left is the disk's (writing the file
+	// out, and reading a big one back for its SHA-256, a minute)
+	if e.Fetched != nil {
 		e.Fetched()
 	}
 	res.Done = e.bitmap.Done()
@@ -634,9 +662,23 @@ func (e *Engine) Run() Result {
 	res.ElapsedS = float64(int(el*10)) / 10
 	res.AvgMiBps = float64(int(float64(st.Bytes()-doneBytes)/(1<<20)/max(el, 1e-9)*100)) / 100
 	res.Complete = res.Done == n
+	whole := res.Complete && len(res.Missing) == 0 && len(res.Failed) == 0
+	if whole {
+		// all in: the file is written out, and its checkpoint isn't written again only to be
+		// removed once the file checks out (a crash before then resumes from the one there,
+		// which is behind, never ahead)
+		if err := f.Sync(); err != nil {
+			res.Failed[-1] = "writing it out: " + err.Error()
+			res.Complete, whole = false, false
+		}
+	} else {
+		_ = e.bitmap.FlushAfter(f.Sync)
+	}
 	if res.Complete && e.Verify && p.File.SHA256 != "" {
 		e.phase.Store("verifying sha256")
-		e.logf("verifying SHA-256 of output…")
+		if !e.Quiet {
+			e.logf("verifying SHA-256 of output…")
+		}
 		sum, err := fileSHA256(f)
 		ok := err == nil && sum == lower(p.File.SHA256)
 		res.SHA256OK, res.SHA256 = &ok, sum
@@ -647,7 +689,7 @@ func (e *Engine) Run() Result {
 		// checkpoint meanwhile so it isn't taken for a finished file
 		e.bitmap.Reset()
 		_ = e.bitmap.Save()
-	case res.Complete && len(res.Missing) == 0 && len(res.Failed) == 0:
+	case whole:
 		_ = os.Remove(e.bitmap.path)
 	}
 	return res

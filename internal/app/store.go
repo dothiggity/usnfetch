@@ -209,6 +209,16 @@ func (s *Store) DonePaths(jobID string) ([]string, error) {
 	return out, nil
 }
 
+// DoneSet: the paths a job finished, to look up many at once (one query, not one per file).
+func (s *Store) DoneSet(jobID string) map[string]bool {
+	ps, _ := s.DonePaths(jobID) // none on an error, as IsDone says false
+	set := make(map[string]bool, len(ps))
+	for _, p := range ps {
+		set[p] = true
+	}
+	return set
+}
+
 // ---- catalog ----
 
 func (s *Store) LoadCatalog() ([]catalog.Entry, error) {
