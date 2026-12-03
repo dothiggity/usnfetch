@@ -92,7 +92,7 @@ Settings, the catalog and your downloads stay. The release notes say if anything
   - Ticking a system ticks the emulator it runs with. You can tick others too, and each says
     which systems use it.
   - Big folders that go with none of the systems, like another collection of games or texture
-    packs, are listed so you can add them.
+    packs, are listed so you can add them. So is the art for systems with no games in the build.
   - The games come first. Pick another system later and only its files download.
 - **Providers** with the same priority download together. A lower one (bigger number) only
   fills in what the others are missing, which is what you want for a block account.

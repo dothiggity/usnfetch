@@ -2,6 +2,7 @@ package share
 
 import (
 	"database/sql"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -67,17 +68,29 @@ type BiosPart struct {
 	Systems []string `json:"systems"` // the folders of the systems that use it
 }
 
+// NoGamesPart: what's named for the systems the front-end has that have no games in the build
+// (HyperSpin's menus of games kept elsewhere, their videos and themes; roms folders of nothing
+// but art): a tick of its own, not part of every pick.
+type NoGamesPart struct {
+	Names   []string // the systems, by the front-end's names, most first
+	Folders []string // taken whole
+	Paths   []string // files elsewhere (HyperSpin's main menu video of one)
+	Size    int64
+	Files   int64
+}
+
 // Parts is a build cut up by system.
 type Parts struct {
 	Systems   []SystemPart
 	Emulators []EmulatorPart
 	Extras    []ExtraPart // biggest first
-	Bios      []BiosPart  // what comes with the systems that use it (biosParts)
-	EmuDir    string      // the emulators folder ("" when there is none)
-	Base      string      // the front-end's folder ("LaunchBox", "RetroBat"; "" = the share's top)
-	Frontend  string      // LaunchBox, RetroBat, HyperSpin, Batocera; "" when not known
-	UsesKnown bool        // the build says which systems use each emulator
-	Size      int64       // the whole share
+	NoGames   NoGamesPart
+	Bios      []BiosPart // what comes with the systems that use it (biosParts)
+	EmuDir    string     // the emulators folder ("" when there is none)
+	Base      string     // the front-end's folder ("LaunchBox", "RetroBat"; "" = the share's top)
+	Frontend  string     // LaunchBox, RetroBat, HyperSpin, Batocera; "" when not known
+	UsesKnown bool       // the build says which systems use each emulator
+	Size      int64      // the whole share
 	Files     int64
 }
 
@@ -365,12 +378,6 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		}
 	}
 
-	take := func(sys int, d tdir) {
-		p := &pt.Systems[sys]
-		p.Folders = append(p.Folders, d.path)
-		p.Size += d.size
-		p.Files += d.count
-	}
 	// a folder holding the systems' folders or the emulators folder is never one system's
 	holds := func(p string) bool {
 		for r := range roots {
@@ -379,6 +386,55 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 			}
 		}
 		return pt.EmuDir != "" && within(pt.EmuDir, p)
+	}
+	// the systems the front-end has with no games here: the ones it lists (HyperSpin's
+	// databases, RetroBat's es_systems.cfg), and folders beside the systems' named for one with
+	// nothing but art and lists in them (Batocera's roms folders); what's named for them is
+	// NoGames, not the rest
+	idle := map[string]string{} // their names, lower case -> as the front-end names them
+	idleDir := map[int]bool{}   // folders beside the systems' that are theirs
+	idleSize := map[string]int64{}
+	for _, n := range fe.names {
+		if l := strings.ToLower(n); l != "main menu" && idle[l] == "" {
+			if _, ok := byKey[l]; !ok {
+				idle[l] = n
+			}
+		}
+	}
+	for r := range roots {
+		i, ok := at[r]
+		if !ok {
+			continue
+		}
+		for _, k := range kids[dirs[i].did] {
+			d := dirs[k]
+			l := strings.ToLower(d.name)
+			if _, ok := homes[d.path]; ok || holds(d.path) || d.path == pt.EmuDir {
+				continue
+			}
+			if _, ok := byKey[l]; ok {
+				continue
+			}
+			if (idle[l] != "" || SystemName(d.name) != d.name) && ix.onlyArt(dirs, kids, k) {
+				idleDir[k] = true
+				if idle[l] == "" {
+					idle[l] = d.name
+				}
+			}
+		}
+	}
+	take := func(sys int, d tdir) {
+		p := &pt.Systems[sys]
+		p.Folders = append(p.Folders, d.path)
+		p.Size += d.size
+		p.Files += d.count
+	}
+	takeIdle := func(d tdir) {
+		ng := &pt.NoGames
+		ng.Folders = append(ng.Folders, d.path)
+		ng.Size += d.size
+		ng.Files += d.count
+		idleSize[strings.ToLower(d.name)] += d.size
 	}
 	var lists []int   // folders whose own files might be laid out one per system
 	var visited []int // folders that go with no system (some of what's in them might)
@@ -397,30 +453,55 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 			for _, k := range ks {
 				if sys, ok := homes[dirs[k].path]; ok {
 					take(sys, dirs[k])
+				} else if idleDir[k] {
+					takeIdle(dirs[k])
 				} else {
 					visit(k) // its BIOS or artwork folder, the front-end's own: the rest
 				}
 			}
 			return
 		}
-		var m int64
+		var m, own int64 // named like systems, and of them like ones with games here
 		for _, k := range ks {
-			if _, ok := byKey[strings.ToLower(dirs[k].name)]; ok && !holds(dirs[k].path) {
+			l := strings.ToLower(dirs[k].name)
+			if _, ok := byKey[l]; (ok || idle[l] != "") && !holds(dirs[k].path) {
 				m++
+				if ok {
+					own++
+				}
 			}
 		}
-		perSystem := laidOutIn(d.path, pt.Base, m, int64(len(ks)))
+		perSystem := own > 0 && laidOutIn(d.path, pt.Base, m, int64(len(ks)))
 		for _, k := range ks {
-			if sys, ok := byKey[strings.ToLower(dirs[k].name)]; ok && perSystem && !holds(dirs[k].path) {
+			l := strings.ToLower(dirs[k].name)
+			sys, ok := byKey[l]
+			switch {
+			case !perSystem || holds(dirs[k].path):
+				visit(k)
+			case ok:
 				take(sys, dirs[k])
-			} else {
+			case idle[l] != "":
+				takeIdle(dirs[k])
+			default:
 				visit(k)
 			}
 		}
 	}
 	visit(root)
-	if err := ix.systemFiles(pt, dirs, lists, byKey); err != nil {
+	shown := maps.Clone(idle) // and the main menu's of menus no longer in the build
+	if err := ix.systemFiles(pt, dirs, lists, byKey, idle, shown, idleSize); err != nil {
 		return nil, false, err
+	}
+	ng := &pt.NoGames
+	for n := range idleSize {
+		ng.Names = append(ng.Names, n)
+	}
+	sort.Slice(ng.Names, func(i, j int) bool {
+		a, b := ng.Names[i], ng.Names[j]
+		return idleSize[a] > idleSize[b] || idleSize[a] == idleSize[b] && a < b
+	})
+	for i, n := range ng.Names { // as the front-end names it
+		ng.Names[i] = shown[n]
 	}
 	pt.Extras = ix.extras(pt, dirs, kids, visited)
 	if pt.Bios, err = ix.biosParts(pt, dirs, kids, visited); err != nil {
@@ -429,11 +510,14 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	return pt, whole, nil
 }
 
-// systemFiles: files named like systems, among files laid out that way. A big build has a
-// million files in these folders: their names come from the folder index alone, in the
-// file's order (anything more reads every file's row, seconds), and only the systems' files
-// are looked up.
-func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[string]int) error {
+// systemFiles: files named like systems, among files laid out that way (and those named for
+// systems with no games here: NoGames, idle as in systemParts; HyperSpin's main menu has a
+// video and a theme for each). A big build has a million files in these folders: their names
+// come from the folder index alone, in the file's order (anything more reads every file's
+// row, seconds), and only the systems' files are looked up.
+func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[string]int, idle, shown map[string]string, idleSize map[string]int64) error {
+	menu := path.Join(pt.Base, "Media", "Main Menu")
+	mainMenu := func(p string) bool { return pt.Frontend == HyperSpin && p != menu && within(p, menu) }
 	found := map[int64]map[string]int{} // a folder laid out per system -> its systems' files -> the system
 	sort.Slice(lists, func(i, j int) bool { return dirs[lists[i]].did < dirs[lists[j]].did })
 	for start := 0; start < len(lists); start += 500 {
@@ -449,6 +533,8 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 			return err
 		}
 		hits := map[int64]map[string]int{}
+		own := map[int64]bool{}        // a file named for a system with games here
+		others := map[int64][]string{} // in HyperSpin's main menu: files named for no system with games
 		for rows.Next() {
 			var did int64
 			var name sql.NullString
@@ -457,11 +543,19 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 				return err
 			}
 			ext := path.Ext(name.String)
-			if sys, ok := byKey[strings.ToLower(strings.TrimSuffix(name.String, ext))]; ok && ext != "" {
+			stem := strings.ToLower(strings.TrimSuffix(name.String, ext))
+			sys, ok := byKey[stem]
+			own[did] = own[did] || ok && ext != ""
+			if !ok && idle[stem] != "" {
+				sys, ok = -1, true
+			}
+			if ok && ext != "" {
 				if hits[did] == nil {
 					hits[did] = map[string]int{}
 				}
 				hits[did][name.String] = sys
+			} else if ext != "" && mainMenu(in[did].path) {
+				others[did] = append(others[did], name.String)
 			}
 		}
 		rows.Close()
@@ -469,7 +563,16 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 			return err
 		}
 		for did, hs := range hits {
-			if d := in[did]; laidOutIn(d.path, pt.Base, int64(len(hs)), d.nfiles) {
+			if d := in[did]; own[did] && laidOutIn(d.path, pt.Base, int64(len(hs)), d.nfiles) {
+				// the main menu's videos, themes and wheels are one per menu: the rest are of
+				// menus with no games here (taken out of the build since)
+				for _, n := range others[did] {
+					stem := strings.TrimSuffix(n, path.Ext(n))
+					if l := strings.ToLower(stem); shown[l] == "" {
+						shown[l] = stem
+					}
+					hs[n] = -1
+				}
 				found[did] = hs
 			}
 		}
@@ -493,10 +596,18 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 					rows.Close()
 					return err
 				}
-				sp := &pt.Systems[hs[name.String]]
-				sp.Paths = append(sp.Paths, p.String)
-				sp.Size += size.Int64
-				sp.Files++
+				if sys := hs[name.String]; sys >= 0 {
+					sp := &pt.Systems[sys]
+					sp.Paths = append(sp.Paths, p.String)
+					sp.Size += size.Int64
+					sp.Files++
+				} else {
+					ng := &pt.NoGames
+					ng.Paths = append(ng.Paths, p.String)
+					ng.Size += size.Int64
+					ng.Files++
+					idleSize[strings.ToLower(strings.TrimSuffix(name.String, path.Ext(name.String)))] += size.Int64
+				}
 			}
 			rows.Close()
 			if err := rows.Err(); err != nil {
@@ -507,7 +618,50 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 	for i := range pt.Systems {
 		sort.Strings(pt.Systems[i].Paths)
 	}
+	sort.Strings(pt.NoGames.Paths)
 	return nil
+}
+
+// artExt: what a system's folder with no games in it holds: art, videos, sounds, manuals,
+// game lists and notes.
+var artExt = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".bmp": true, ".webp": true, ".svg": true,
+	".tga": true, ".ico": true, ".mp4": true, ".mkv": true, ".avi": true, ".flv": true, ".webm": true, ".m4v": true, ".mov": true,
+	".wmv": true, ".mpg": true, ".mpeg": true, ".mp3": true, ".ogg": true, ".wav": true, ".flac": true, ".pdf": true, ".cbz": true,
+	".txt": true, ".nfo": true, ".xml": true, ".ini": true, ".cfg": true, ".json": true, ".html": true, ".htm": true, ".md": true,
+	".url": true, ".lnk": true, ".db": true, ".swf": true}
+
+// onlyArt: folder i holds nothing but artExt files (or nothing); not one of more than 20,000
+// files (that many is games the build's layout hides).
+func (ix *Index) onlyArt(dirs []tdir, kids map[int64][]int, i int) bool {
+	if dirs[i].count > 20000 {
+		return false
+	}
+	var dids []any
+	queue := []int{i}
+	for len(queue) > 0 {
+		j := queue[0]
+		queue = queue[1:]
+		if dirs[j].nfiles > 0 {
+			dids = append(dids, dirs[j].did)
+		}
+		queue = append(queue, kids[dirs[j].did]...)
+	}
+	for start := 0; start < len(dids); start += 500 {
+		part := dids[start:min(start+500, len(dids))]
+		rows, err := ix.db.Query("SELECT name FROM dir_files WHERE did IN ("+marks(len(part))+")", part...)
+		if err != nil {
+			return false
+		}
+		for rows.Next() {
+			var name sql.NullString
+			if rows.Scan(&name) != nil || !artExt[strings.ToLower(path.Ext(name.String))] {
+				rows.Close()
+				return false
+			}
+		}
+		rows.Close()
+	}
+	return true
 }
 
 // marks: n SQL placeholders, "?,?,?".

@@ -56,7 +56,12 @@ func (s *Server) systemRoutes() {
 			bios = append(bios, map[string]any{"path": b.Path, "folder": b.Folder, "size": b.Size, "files": b.Files, "systems": b.Systems})
 			rest, restFiles = rest-b.Size, restFiles-b.Files
 		}
-		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras, "bios": bios,
+		var noGames any // what's named for systems with no games here: a tick of its own
+		if ng := pt.NoGames; ng.Files > 0 {
+			noGames = map[string]any{"names": ng.Names[:min(len(ng.Names), 8)], "count": len(ng.Names), "size": ng.Size, "files": ng.Files}
+			rest, restFiles = rest-ng.Size, restFiles-ng.Files
+		}
+		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras, "bios": bios, "no_games": noGames,
 			"frontend": pt.Frontend, "emu_dir": pt.EmuDir, "base": pt.Base,
 			"rest": rest, "rest_files": restFiles, "size": pt.Size, "files": pt.Files}, nil
 	})
@@ -93,12 +98,12 @@ func (s *Server) shareReader(ix *share.Index) share.ReadFile {
 }
 
 // pickSystems: the selection of a build's picked systems (system folders), emulators
-// (emulator folders) and big folders that go with no system (extras): everything but what
-// goes with the others. Nothing comes that wasn't named, but what goes with no system and
-// isn't big (the front-end itself, its themes), and the BIOS files of the systems picked
-// (share.BiosPart). The folders holding what's
-// left out are taken file by file and folder by folder; the rest whole.
-func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extras []string) (*selection, error) {
+// (emulator folders), big folders that go with no system (extras) and, with noGames, what's
+// named for systems with no games here: everything but what goes with the others. Nothing
+// comes that wasn't named, but what goes with no system and isn't big (the front-end itself,
+// its themes), and the BIOS files of the systems picked (share.BiosPart). The folders
+// holding what's left out are taken file by file and folder by folder; the rest whole.
+func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extras []string, noGames bool) (*selection, error) {
 	pt, err := ix.SystemParts(read)
 	if err != nil {
 		return nil, err
@@ -138,6 +143,14 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 	for _, x := range pt.Extras {
 		if !wantExtra[x.Folder] {
 			skipDir[x.Folder] = true
+		}
+	}
+	if !noGames {
+		for _, f := range pt.NoGames.Folders {
+			skipDir[f] = true
+		}
+		for _, p := range pt.NoGames.Paths {
+			skipFile[p] = true
 		}
 	}
 	for _, b := range pt.Bios { // BIOS files and folders: with the systems that use them

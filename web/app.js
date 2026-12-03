@@ -1598,6 +1598,10 @@ async function pickSystemsDialog(s) {
   const bios = r.bios || [];   // BIOS files and folders: each comes with any picked system that uses it
   const biosOn = () => bios.filter((b) => b.systems.some((f) => picked.has(f)));
   const extraOn = new Set((kept && kept.extras_on || []).filter((f) => extras.some((x) => x.folder === f)));
+  // the art, videos and settings of systems with no games in the build (HyperSpin's menus of
+  // games kept elsewhere): a tick of its own, off unless ticked here before
+  const ng = r.no_games || null;
+  let ngOn = !!(ng && kept && kept.no_games);
   // ticking a system ticks the emulator it runs with, when the build says: its default, or
   // each that can run it when none is; unticking it unticks those again, unless another
   // picked system has them or they were ticked by hand (auto: emulator -> the systems it's for)
@@ -1646,7 +1650,10 @@ async function pickSystemsDialog(s) {
       e.name, r.emulators_known ? (e.systems.length || (e.also || []).length ? "for " + usedBy(e) : `${fe} doesn't use it`) : "", null, e.size)));
   }
   function drawExtras() {
-    put(extraBox, extras.map((x) => row(extraOn.has(x.folder), (ev) => { ev.target.checked ? extraOn.add(x.folder) : extraOn.delete(x.folder); changed(false); },
+    const ngNames = ng ? (ng.count > 3 ? `${ng.names.slice(0, 3).join(", ")} and ${(ng.count - 3).toLocaleString()} more` : ng.names.join(", ")) : "";
+    put(extraBox, ng ? row(ngOn, (ev) => { ngOn = ev.target.checked; changed(false); }, "Systems with no games here", " · " + ngNames,
+      `${ng.files.toLocaleString()} file${ng.files === 1 ? "" : "s"}`, ng.size) : null,
+    extras.map((x) => row(extraOn.has(x.folder), (ev) => { ev.target.checked ? extraOn.add(x.folder) : extraOn.delete(x.folder); changed(false); },
       x.folder, "", `${x.files.toLocaleString()} file${x.files === 1 ? "" : "s"}`, x.size)));
   }
   function drawSums() {
@@ -1655,10 +1662,11 @@ async function pickSystemsDialog(s) {
     for (const b of biosOn()) sys += b.size;
     for (const e of r.emulators) if (emuOn.has(e.folder)) emu += e.size;
     for (const x of extras) if (extraOn.has(x.folder)) extra += x.size;
+    if (ngOn) extra += ng.size;
     const cells = [
       h("div", {}, h("div", { class: "k" }, "Systems"), h("div", { class: "v" }, `${picked.size} of ${r.systems.length}`), h("div", { class: "s faint" }, fmtBytes(sys))),
       r.emulators.length ? h("div", {}, h("div", { class: "k" }, "Emulators"), h("div", { class: "v" }, `${emuOn.size} of ${r.emulators.length}`), h("div", { class: "s faint" }, fmtBytes(emu))) : null,
-      extras.length ? h("div", {}, h("div", { class: "k" }, "Big folders"), h("div", { class: "v" }, `${extraOn.size} of ${extras.length}`), h("div", { class: "s faint" }, fmtBytes(extra))) : null,
+      extras.length || ng ? h("div", {}, h("div", { class: "k" }, "Big folders"), h("div", { class: "v" }, `${extraOn.size + (ngOn ? 1 : 0)} of ${extras.length + (ng ? 1 : 0)}`), h("div", { class: "s faint" }, fmtBytes(extra))) : null,
       h("div", {}, h("div", { class: "k" }, "Download"), h("div", { class: "v" }, fmtBytes(sys + emu + extra + r.rest)), h("div", { class: "s faint" }, `of ${fmtBytes(r.size)}`)),
     ].filter(Boolean);
     put(sums, h("div", { class: cells.length > 3 ? "facts four" : "facts" }, ...cells));
@@ -1668,7 +1676,7 @@ async function pickSystemsDialog(s) {
   function changed(redraw = true) {   // the emulators are drawn again either way: a system's tick ticks some
     if (redraw) { drawSystems(); drawExtras(); }
     drawEmus(); drawSums();
-    store.set("pick." + s.id, { systems: [...picked], emulators: [...emuOn], extras_on: [...extraOn],
+    store.set("pick." + s.id, { systems: [...picked], emulators: [...emuOn], extras_on: [...extraOn], no_games: ngOn,
       emu_auto: Object.fromEntries([...auto].map(([e, l]) => [e, [...l]])) });
   }
   let reviewing = false;   // (the dialog's button comes back on as soon as run returns)
@@ -1676,10 +1684,11 @@ async function pickSystemsDialog(s) {
     if (reviewing) return;
     reviewing = true;
     const on = extras.filter((x) => extraOn.has(x.folder));
-    const sel = { systems: [...picked], emulators: [...emuOn], extras: on.map((x) => x.folder) };
+    const sel = { systems: [...picked], emulators: [...emuOn], extras: on.map((x) => x.folder), no_games: ngOn };
     const items = [...picked].map((f) => [byFolder[f].name, { folder: true, size: byFolder[f].size, count: byFolder[f].files }])
       .concat(r.emulators.filter((e) => emuOn.has(e.folder)).map((e) => [`${e.name} (emulator)`, { folder: true, size: e.size, count: e.files }]))
       .concat(on.map((x) => [x.folder, { folder: true, size: x.size, count: x.files }]))
+      .concat(ngOn ? [["Systems with no games here", { folder: true, size: ng.size, count: ng.files }]] : [])
       .concat(biosOn().length ? [["Their BIOS files", { folder: true, size: biosOn().reduce((a, b) => a + b.size, 0), count: biosOn().reduce((a, b) => a + b.files, 0) }]] : [])
       .concat([[`${base || "The build"} itself and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
     go.disabled = true;
@@ -1697,8 +1706,9 @@ async function pickSystemsDialog(s) {
     r.emulators.length ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Emulators"),
       h("div", { class: "help" }, r.emulators_known ? `Ticking a system ticks the emulator ${fe} runs it with. Each one says which systems can use it, from ${fe}'s settings.` : "The build doesn't say which systems use which, so tick the ones you need."),
       emuBox) : null,
-    extras.length ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Big folders"),
-      h("div", { class: "help" }, "These go with none of the systems: other collections, a system named differently, or texture packs in a BIOS folder."),
+    extras.length || ng ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Big folders"),
+      h("div", { class: "help" }, "These go with none of the systems: " + (ng ? `the art, videos and settings ${fe} has for systems with no games in this build, ` : "") +
+        "other collections, a system named differently, or texture packs in a BIOS folder."),
       extraBox) : null);
   drawSums();
   setTimeout(() => filt.focus(), 30);

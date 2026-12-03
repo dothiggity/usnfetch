@@ -76,6 +76,9 @@ func partsOf(pt *Parts) string {
 	for _, x := range pt.Extras {
 		l = append(l, "extra "+x.Folder)
 	}
+	if ng := pt.NoGames; ng.Files > 0 || len(ng.Folders) > 0 {
+		l = append(l, fmt.Sprintf("no games (%s): %s", strings.Join(ng.Names, ", "), strings.Join(append(append([]string{}, ng.Folders...), ng.Paths...), ", ")))
+	}
 	var bios []string
 	for _, b := range pt.Bios {
 		sys := append([]string{}, b.Systems...)
@@ -219,8 +222,11 @@ func TestPartsHyperSpin(t *testing.T) {
 		"Arcade/Nintendo 64/Roms/Turbo Badger (USA).z64": 0, "Arcade/Nintendo 64/Roms/Gravity Orchard (USA).z64": 0,
 		"Arcade/Sony Playstation 2/Roms/Cloud Pilot (USA).iso": 0, "Arcade/Sony Playstation 2/Roms/Echo Lagoon (USA).iso": 0,
 		"Arcade/Media/Nintendo 64/Images/Wheel/Turbo Badger (USA).png": 0, "Arcade/Media/Sony Playstation 2/Video/Cloud Pilot (USA).mp4": 0,
-		"Arcade/Media/Main Menu/Images/Wheel/Nintendo 64.png": 0,
-		"Arcade/RocketLauncher/RocketLauncher.exe":            0, "Arcade/RocketLauncher/Settings/Global Emulators.ini": 0,
+		"Arcade/Media/Main Menu/Images/Wheel/Nintendo 64.png": 0, "Arcade/Media/Main Menu/Images/Wheel/Sony Playstation 2.png": 0,
+		// the main menu's video of each system goes with it; one of a menu with no games here doesn't come with every pick
+		"Arcade/Media/Main Menu/Video/Nintendo 64.mp4": 0, "Arcade/Media/Main Menu/Video/Old Adverts.mp4": 0, "Arcade/Media/Main Menu/Video/Sony Playstation 2.mp4": 0,
+		"Arcade/Media/Main Menu/Video/Override Transitions/a.mp4": 0, "Arcade/Media/Main Menu/Sound/Wheel Click.mp3": 0,
+		"Arcade/RocketLauncher/RocketLauncher.exe": 0, "Arcade/RocketLauncher/Settings/Global Emulators.ini": 0,
 		"Arcade/RocketLauncher/Settings/Nintendo 64/Emulators.ini": 0, "Arcade/RocketLauncher/Settings/Sony Playstation 2/Emulators.ini": 0,
 		"Arcade/RocketLauncher/Media/Bezels/Nintendo 64/bezel.png": 0, "Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2/bezel.png": 0,
 		"Arcade/Emulators/RetroArch/retroarch.exe": 0, "Arcade/Emulators/PCSX2/pcsx2.exe": 0, "Arcade/Emulators/ScummVM/scummvm.exe": 0,
@@ -279,17 +285,18 @@ Taito Type X2: Arcade/Taito Type X2, 1`; strings.Join(got, "\n") != want {
 	checkParts(t, pt, HyperSpin, "Arcade", "Arcade/Emulators", `
 Arcade/Amiga CD32/roms: Arcade/Amiga CD32, Arcade/Databases/Commodore Amiga CD32, Arcade/Media/Commodore Amiga CD32
 Arcade/Mame/roms: Arcade/Databases/Capcom Classics, Arcade/Databases/MAME, Arcade/Mame, Arcade/Media/Capcom Classics, Arcade/Media/MAME, Arcade/RocketLauncher/Settings/Capcom Classics, Arcade/RocketLauncher/Settings/MAME
-Arcade/Nintendo 64/Roms: Arcade/Databases/Nintendo 64, Arcade/Media/Nintendo 64, Arcade/Nintendo 64, Arcade/RocketLauncher/Media/Bezels/Nintendo 64, Arcade/RocketLauncher/Settings/Nintendo 64
+Arcade/Nintendo 64/Roms: Arcade/Databases/Nintendo 64, Arcade/Media/Nintendo 64, Arcade/Nintendo 64, Arcade/RocketLauncher/Media/Bezels/Nintendo 64, Arcade/RocketLauncher/Settings/Nintendo 64, Arcade/Media/Main Menu/Images/Wheel/Nintendo 64.png, Arcade/Media/Main Menu/Video/Nintendo 64.mp4
 Arcade/RocketLauncher/Taito Type X/Games: Arcade/Databases/Taito Type X, Arcade/RocketLauncher/Settings/Taito Type X, Arcade/RocketLauncher/Taito Type X
 Arcade/ScummVM/roms: Arcade/Databases/ScummVM, Arcade/ScummVM
 Arcade/Sega CD/CDImages: Arcade/Databases/Sega CD, Arcade/Sega CD
-Arcade/Sony Playstation 2/Roms: Arcade/Databases/Sony Playstation 2, Arcade/Media/Sony Playstation 2, Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2, Arcade/RocketLauncher/Settings/Sony Playstation 2, Arcade/Sony Playstation 2
+Arcade/Sony Playstation 2/Roms: Arcade/Databases/Sony Playstation 2, Arcade/Media/Sony Playstation 2, Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2, Arcade/RocketLauncher/Settings/Sony Playstation 2, Arcade/Sony Playstation 2, Arcade/Media/Main Menu/Images/Wheel/Sony Playstation 2.png, Arcade/Media/Main Menu/Video/Sony Playstation 2.mp4
 Arcade/Taito Type X2: Arcade/Databases/Taito Type X2, Arcade/Taito Type X2
 emulator Arcade/Emulators/MAME: Arcade/Mame/roms (runs Arcade/Mame/roms)
 emulator Arcade/Emulators/PCLauncher: Arcade/RocketLauncher/Taito Type X/Games (runs Arcade/RocketLauncher/Taito Type X/Games)
 emulator Arcade/Emulators/PCSX2: Arcade/Sony Playstation 2/Roms (runs Arcade/Sony Playstation 2/Roms)
 emulator Arcade/Emulators/RetroArch: Arcade/Nintendo 64/Roms (runs Arcade/Nintendo 64/Roms)
-emulator Arcade/Emulators/ScummVM: `)
+emulator Arcade/Emulators/ScummVM:
+no games (Old Adverts, Game Pocket): Arcade/Databases/Game Pocket, Arcade/Databases/Old Adverts, Arcade/Media/Old Adverts, Arcade/RocketLauncher/Settings/Game Pocket, Arcade/RocketLauncher/Settings/Old Adverts, Arcade/Media/Main Menu/Video/Old Adverts.mp4`)
 }
 
 // Batocera: roms and saves per system, the emulators part of Batocera itself.

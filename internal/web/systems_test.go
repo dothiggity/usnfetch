@@ -81,7 +81,7 @@ func TestPickSystems(t *testing.T) {
 	}
 
 	// Nintendo 64 and Sega Genesis, with RetroArch, without the collection
-	sel, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis"}, []string{"LaunchBox/Emulators/RetroArch"}, []string{})
+	sel, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis"}, []string{"LaunchBox/Emulators/RetroArch"}, []string{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestPickSystems(t *testing.T) {
 		extras []string
 		want   bool
 	}{{nil, false}, {[]string{"Collection"}, true}} {
-		with, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64"}, nil, c.extras)
+		with, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64"}, nil, c.extras, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +131,7 @@ func TestPickSystems(t *testing.T) {
 
 	// everything picked: the whole share (RetroBat's BIOS: TestPickSystemsBios)
 	all, err := pickSystems(ix, nil, []string{"LaunchBox/Games/Nintendo 64", "LaunchBox/Games/Sega Genesis", "LaunchBox/Games/Sony Playstation"},
-		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"}, []string{"Collection"})
+		[]string{"LaunchBox/Emulators/RetroArch", "LaunchBox/Emulators/DuckStation", "LaunchBox/Emulators/MAME"}, []string{"Collection"}, true)
 	if err != nil || all.sel != nil || all.count != int64(len(files)) {
 		t.Errorf("all of it: %v, %d files, %v", all.sel, all.count, err)
 	}
@@ -203,7 +203,7 @@ func TestPickSystemsBios(t *testing.T) {
 		{[]string{"RetroBat/roms/psx"}, []string{"RetroBat/bios/pcsx2/textures"},
 			"Machines/MSX/config.ini pcsx2/bios/scph39001.bin pcsx2/textures/SLUS-00001/a.dds readme.txt scph5501.bin"},
 	} {
-		sel, err := pickSystems(ix, nil, c.systems, nil, c.extras)
+		sel, err := pickSystems(ix, nil, c.systems, nil, c.extras, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,11 +220,60 @@ func TestPickSystemsBios(t *testing.T) {
 		}
 	}
 	// what goes first: the system's games, then what goes with it (its BIOS), then the rest
-	sel, err := pickSystems(ix, nil, []string{"RetroBat/roms/psx"}, nil, nil)
+	sel, err := pickSystems(ix, nil, []string{"RetroBat/roms/psx"}, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := fmt.Sprint(sel.order); got != "[[RetroBat/roms/psx/] [RetroBat/bios/scph5501.bin]]" {
 		t.Errorf("order %s", got)
+	}
+}
+
+// What's named for systems with no games here (a roms folder of scraped art, its saves)
+// comes only when it's ticked, and the systems list says how much it is.
+func TestPickSystemsNoGames(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f0-3.usnindex")
+	b, err := share.NewBuilder(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []string{
+		"userdata/system/batocera.conf", "userdata/roms/n64/Turbo Badger (USA).z64", "userdata/roms/n64/Gravity Orchard (USA).z64",
+		"userdata/roms/psx/Pixel Harbor (USA).chd", "userdata/roms/psx/Echo Lagoon (USA).chd", "userdata/saves/psx/Pixel Harbor.srm",
+		"userdata/roms/3ds/_info.txt", "userdata/roms/3ds/images/Sky Lantern.png", "userdata/saves/3ds/Sky Lantern.sav",
+	}
+	d := &share.Doc{SegSize: 100}
+	for i, f := range files {
+		d.Files = append(d.Files, share.FileRec{FileID: string(rune('a' + i)), Path: f, Size: 1000, Segments: []int64{int64(i)}})
+	}
+	if err := b.ApplyDoc(d, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Finish(nil); err != nil {
+		t.Fatal(err)
+	}
+	ix, err := share.OpenIndex(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ix.Close()
+	if err := ix.EnsureTree(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, on := range []bool{false, true} {
+		sel, err := pickSystems(ix, nil, []string{"userdata/roms/psx"}, nil, nil, on)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := &app.Job{FileSel: sel.sel}
+		if j.Wants("userdata/roms/3ds/images/Sky Lantern.png") != on || j.Wants("userdata/saves/3ds/Sky Lantern.sav") != on {
+			t.Errorf("no games ticked %v: 3ds's art %v, saves %v", on, j.Wants("userdata/roms/3ds/images/Sky Lantern.png"), j.Wants("userdata/saves/3ds/Sky Lantern.sav"))
+		}
+		if !j.Wants("userdata/roms/psx/Pixel Harbor (USA).chd") || !j.Wants("userdata/system/batocera.conf") || j.Wants("userdata/roms/n64/Turbo Badger (USA).z64") {
+			t.Errorf("no games ticked %v: the pick itself changed", on)
+		}
+		if want := int64(3 + 1); !on && sel.count != want { // psx's 3 and Batocera's own; not n64's or 3ds's
+			t.Errorf("no games ticked %v: %d files, want %d", on, sel.count, want)
+		}
 	}
 }

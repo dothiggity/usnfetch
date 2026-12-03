@@ -64,7 +64,7 @@ func (c *selCache) remember(key string, work func() (any, error)) (any, error) {
 
 // selKey: what a request picked of this index, as a key.
 func selKey(ix *share.Index, b map[string]any) string {
-	j, _ := json.Marshal([]any{b["systems"], b["emulators"], b["extras"], b["paths"], b["folders"]})
+	j, _ := json.Marshal([]any{b["systems"], b["emulators"], b["extras"], b["no_games"] == true, b["paths"], b["folders"]})
 	return fmt.Sprintf("%p %s %s", ix, ix.Path, j)
 }
 

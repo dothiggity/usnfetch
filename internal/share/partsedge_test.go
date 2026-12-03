@@ -106,3 +106,60 @@ func TestPartsEdges(t *testing.T) {
 		has(t, pt, []string{"bios LaunchBox/BIOS/scph5501.bin (5 bytes): LaunchBox/Games/Sony Playstation, LaunchBox/Games/Sony Playstation (Translations)"}, nil)
 	})
 }
+
+// What's named for a system with no games here (its roms folder of nothing but art, its theme
+// folder, saves and decorations) is a tick of its own, not part of every pick.
+func TestPartsNoGames(t *testing.T) {
+	line := func(pt *Parts) string {
+		for _, l := range strings.Split(partsOf(pt), "\n") {
+			if strings.HasPrefix(l, "no games") {
+				return l
+			}
+		}
+		return ""
+	}
+	t.Run("retrobat", func(t *testing.T) {
+		es := "RetroBat/emulationstation/.emulationstation/"
+		pt, err := testBuild(t, map[string]int64{
+			"RetroBat/retrobat.exe": 0, es + "es_systems.cfg": 0,
+			"RetroBat/roms/psx/Pixel Harbor (USA).chd": 0, "RetroBat/roms/psx/Echo Lagoon (USA).chd": 0, "RetroBat/roms/psx/images/Pixel Harbor.png": 0,
+			"RetroBat/roms/n64/Turbo Badger (USA).z64": 0, "RetroBat/roms/n64/Gravity Orchard (USA).z64": 0,
+			// scraped art for a system whose games aren't in the build
+			"RetroBat/roms/3ds/images/Sky Lantern.png": 0, "RetroBat/roms/3ds/videos/Sky Lantern.mp4": 0, "RetroBat/roms/3ds/gamelist.xml": 0,
+			// games of a system the layout doesn't show: still with every pick
+			"RetroBat/roms/ports/Quest/quest.exe": 0,
+			es + "themes/Carbon/theme.xml":        0, es + "themes/Carbon/psx/logo.svg": 0, es + "themes/Carbon/n64/logo.svg": 0,
+			es + "themes/Carbon/3ds/logo.svg": 0, es + "themes/Carbon/x68000/logo.svg": 0, es + "themes/Carbon/_inc/font.ttf": 0,
+			"RetroBat/emulators/retroarch/retroarch.exe": 0,
+		}).SystemParts(testReader(map[string]string{
+			es + "es_systems.cfg": `<systemList><system><name>psx</name><path>~\..\roms\psx</path></system><system><name>n64</name></system>
+<system><name>3ds</name></system><system><name>x68000</name><fullname>X68000</fullname></system></systemList>`,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := line(pt), "no games (3ds, x68000): "+es+"themes/Carbon/3ds, "+es+"themes/Carbon/x68000, RetroBat/roms/3ds"; got != want {
+			t.Errorf("got  %s\nwant %s\nall:\n%s", got, want, partsOf(pt))
+		}
+		if !strings.Contains(partsOf(pt), "RetroBat/roms/psx: "+es+"themes/Carbon/psx, RetroBat/roms/psx") {
+			t.Errorf("psx's theme folder:\n%s", partsOf(pt))
+		}
+	})
+	t.Run("batocera", func(t *testing.T) {
+		pt, err := testBuild(t, map[string]int64{
+			"userdata/system/batocera.conf":            0,
+			"userdata/roms/n64/Turbo Badger (USA).z64": 0, "userdata/roms/n64/Gravity Orchard (USA).z64": 0,
+			"userdata/roms/psx/Pixel Harbor (USA).chd": 0, "userdata/roms/psx/Echo Lagoon (USA).chd": 0,
+			// Batocera's folder for every system, with its note; one with art scraped
+			"userdata/roms/gamegear/_info.txt": 0, "userdata/roms/3ds/_info.txt": 0, "userdata/roms/3ds/images/Sky Lantern.png": 0,
+			"userdata/saves/psx/Pixel Harbor.srm": 0, "userdata/saves/3ds/Sky Lantern.sav": 0,
+			"userdata/decorations/frame/systems/n64.png": 0, "userdata/decorations/frame/systems/psx.png": 0, "userdata/decorations/frame/systems/3ds.png": 0,
+		}).SystemParts(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := line(pt), "no games (3ds, gamegear): userdata/roms/3ds, userdata/roms/gamegear, userdata/saves/3ds, userdata/decorations/frame/systems/3ds.png"; got != want {
+			t.Errorf("got  %s\nwant %s\nall:\n%s", got, want, partsOf(pt))
+		}
+	})
+}

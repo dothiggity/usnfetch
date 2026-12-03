@@ -79,6 +79,7 @@ type feInfo struct {
 	uses    map[string][]string // an emulator's folder -> the games folders of the systems that use it; nil: not known
 	runs    map[string][]string // an emulator's folder -> the games folders of the systems it's the default of
 	also    map[string][]string // an emulator's folder -> what else uses it, by the front-end's names for them
+	names   []string            // every system it lists, with games here or not (HyperSpin's databases, es_systems.cfg)
 	whole   bool                // every file there was read (none failed)
 }
 
@@ -110,16 +111,28 @@ func frontendInfo(pt *Parts, t tree, read ReadFile) feInfo {
 			}
 		}
 	case RetroBat:
-		if len(pt.Emulators) > 0 {
-			for _, p := range []string{"emulationstation/.emulationstation/es_systems.cfg", "system/templates/emulationstation/es_systems.cfg"} {
-				if b := get(path.Join(pt.Base, p), 16<<20); b != nil {
+		for _, p := range []string{"emulationstation/.emulationstation/es_systems.cfg", "system/templates/emulationstation/es_systems.cfg"} {
+			if b := get(path.Join(pt.Base, p), 16<<20); b != nil {
+				fe.names = esSystemNames(b)
+				if len(pt.Emulators) > 0 {
 					fe.uses, fe.runs = retroBatUses(pt, b)
-					break
 				}
+				break
 			}
 		}
 	case HyperSpin:
 		fe.aliases, fe.more, fe.uses, fe.runs = hyperSpinSettings(pt, t, get)
+		// a menu for each system it has, with games here or not, and media for each (some of
+		// menus taken out since); not HyperSpin's own
+		for _, p := range []string{"Databases", "Media"} {
+			if db, ok := t.find(path.Join(pt.Base, p)); ok {
+				for _, d := range t.children(db) {
+					if !hyperSpinOwn[strings.ToLower(d.name)] {
+						fe.names = append(fe.names, d.name)
+					}
+				}
+			}
+		}
 	}
 	fe.whole = !failed.Load()
 	return fe
@@ -349,6 +362,46 @@ func retroBatUses(pt *Parts, data []byte) (uses, runs map[string][]string) {
 		}
 	}
 	return uses, runs
+}
+
+// hyperSpinOwn: names of HyperSpin's own folders (its media types, its main menu), never a
+// menu's, wherever one is (a stray Media/Video).
+var hyperSpinOwn = map[string]bool{"frontend": true, "main menu": true, "media": true, "_default": true, "default": true,
+	"images": true, "video": true, "videos": true, "themes": true, "sound": true, "sounds": true, "wheel": true, "artwork1": true,
+	"artwork2": true, "artwork3": true, "artwork4": true, "backgrounds": true, "letters": true, "special": true, "genre": true,
+	"other": true, "pointer": true, "databases": true, "settings": true}
+
+// esSystemNames: the systems an es_systems.cfg lists, by their short names ("snes", "3ds").
+func esSystemNames(data []byte) []string {
+	var out []string
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.Strict = false
+	depth, inSystem := 0, 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			switch {
+			case t.Name.Local == "system":
+				inSystem = depth
+			case t.Name.Local == "name" && inSystem > 0 && depth == inSystem+1:
+				var n string
+				if dec.DecodeElement(&n, &t) == nil && strings.TrimSpace(n) != "" {
+					out = append(out, strings.TrimSpace(n))
+				}
+				depth--
+			}
+		case xml.EndElement:
+			if depth == inSystem {
+				inSystem = 0
+			}
+			depth--
+		}
+	}
 }
 
 // hyperSpinSettings: what RocketLauncher's settings say of a HyperSpin build's systems (all
