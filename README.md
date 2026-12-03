@@ -19,6 +19,7 @@ you download is up to you.
 
 - Browse a share before you download it, with a box-art gallery for game builds.
 - Download what you tick, or the whole share. It shows the size and your free space first.
+- Download just the systems you want from a big build, with the emulators and BIOS files they use.
 - Search every build you've opened for a game or a BIOS file.
 - Search inside one build by kind: games, BIOS, videos, pictures, music, documents, archives.
 - Put games straight into RetroBat, Batocera, ES-DE / EmuDeck or LaunchBox, art included.
@@ -51,6 +52,9 @@ you download is up to you.
 4. Add links. **Catalog → Add** imports a list of `usn://` links or opens one share, and
    **Activity → Add links** downloads whole shares.
 
+To keep everything in the folder you unzipped it to (on a USB drive, say), put an empty file
+called `portable` next to `usnfetch.exe` before you start it the first time.
+
 The builds aren't code-signed yet, so Windows may say it protected your PC. Check the zip against
 the checksums file on the release page, then choose More info → Run anyway.
 
@@ -62,7 +66,9 @@ Settings, the catalog and your downloads stay. The release notes say if anything
 ## Good to know
 
 - **Downloads** get a folder per share in your download folder. A single `.zip` or `.7z` stays
-  zipped, RAR sets get unpacked. You can change both under Options when you download.
+  zipped, RAR sets get unpacked. You can change both under Options when you download. Files
+  already there are skipped, and one you've changed since (a game list, a settings file) is
+  kept. To put the original back, choose Check them first under Options.
 - **Search** only knows the builds you've opened or downloaded. The line under each Download
   button says where it goes, and its arrow has the other way.
 - **Libraries** are the devices you play on. Add each one in Settings → Libraries and give it a
@@ -78,13 +84,16 @@ Settings, the catalog and your downloads stay. The release notes say if anything
 - **One copy per game** is a checkbox when you download. The region order is in Settings →
   Downloads → Preferred regions. Turn on Only these regions there to leave out games that
   never came out in them: set the regions to USA for USA copies only. Games with no region in
-  their name, like arcade sets, still come.
-- **Pick systems** on a build's page downloads only the systems you tick. Each comes with its
-  art, videos, manuals, game list and the BIOS files it uses, and the front-end itself always
-  comes along. It knows LaunchBox, RetroBat, HyperSpin and Batocera builds. Ticking a system
-  ticks the emulator it runs with. Other emulators can be ticked too, and each says which
-  systems use it. Big folders that go with none of the systems, like another collection of
-  games or texture packs, are listed so you can add them. Nothing is ticked when it opens.
+  their name, like arcade sets, still come. So do each system's art and game list.
+- **Pick systems** on a build's page downloads only the systems you tick. It knows LaunchBox,
+  RetroBat, HyperSpin and Batocera builds.
+  - Each system comes with its games, art, videos, manuals, game list and the BIOS files it
+    uses. The front-end itself always comes along.
+  - Ticking a system ticks the emulator it runs with. You can tick others too, and each says
+    which systems use it.
+  - Big folders that go with none of the systems, like another collection of games or texture
+    packs, are listed so you can add them.
+  - The games come first. Pick another system later and only its files download.
 - **Providers** with the same priority download together. A lower one (bigger number) only
   fills in what the others are missing, which is what you want for a block account.
 - **Advanced settings** stay hidden until you turn on Show advanced at the top of Settings.

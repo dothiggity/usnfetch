@@ -2717,6 +2717,9 @@ async function pageSetup(parts) {
       h("p", { class: "muted" }, "usnfetch downloads usn:// shares straight from your own Usenet provider, decrypting and checking every file as it lands. Setting it up takes a minute:"),
       h("ol", { class: "plan" }, h("li", {}, h("b", {}, "Your Usenet provider"), " — server, username and password, or import them from SABnzbd."),
         h("li", {}, h("b", {}, "Folders"), " — where downloads go."), h("li", {}, h("b", {}, "Adding shares"), " — how to bring in the links you have.")),
+      // the moment to go portable: nothing is saved yet, so there's nothing to move
+      info.data_from === "default" ? h("p", { class: "faint small" },
+        `Settings and share indexes go in ${info.data_dir}, so a new version finds them wherever you put it. To keep everything next to ${info.program || "usnfetch"} instead (on a USB drive, say), close usnfetch now, put an empty file called portable there and start it again.`) : null,
       foot(h("button", { class: "btn ghost", onclick: () => later().catch(fail) }, "Set up later"), h("span", { class: "grow" }),
         h("button", { class: "btn primary", onclick: () => go("providers") }, "Start"))));
     return;
