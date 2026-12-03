@@ -19,7 +19,7 @@ import (
 // both from the share indexes kept in the cache (share/cache.go).
 
 // insideVersion: bump to work the summaries out again (after changing share.Inside).
-const insideVersion = 7 // 2: games grouped by title, each build's game list kept; 3: one name per console; 4: scene-style names, more console names; 5: BIOS files, game file counts; 6: HyperSpin systems; 7: HyperSpin systems named otherwise, games in CDImages
+const insideVersion = 8 // 2: games grouped by title, each build's game list kept; 3: one name per console; 4: scene-style names, more console names; 5: BIOS files, game file counts; 6: HyperSpin systems; 7: HyperSpin systems named otherwise, games in CDImages; 8: no hidden folders as systems, more console names
 
 // cachedIndex: the cache file this share's index is kept in (the full index if there is
 // one, else its file list, plain or zipped), "" if none.
@@ -109,6 +109,7 @@ func (s *Server) fillInside() {
 // index: what's inside the share is worked out now, unless it's known already. It runs on
 // the job's goroutine, so no other job of the share opens the index meanwhile.
 func (s *Server) indexed(link string) {
+	s.tallies.forget() // its files are in the download folder now: counted again when next asked
 	if info := s.M.Store.ShareInfo(link); info != nil && num(info["inside_v"], 0) >= insideVersion {
 		return
 	}

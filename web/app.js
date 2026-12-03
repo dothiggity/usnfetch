@@ -90,6 +90,8 @@ function icon(name, cls = "i") {
 }
 
 const GB = 1e9;
+// nOf: a count and its word, one or many ("1 file", "2 files")
+const nOf = (n, one, many = one + "s") => `${(n || 0).toLocaleString()} ${n === 1 ? one : many}`;
 function fmtBytes(n, digits = 1) {
   if (n == null) return "—";
   const u = [["TB", 1e12], ["GB", 1e9], ["MB", 1e6], ["KB", 1e3]];
@@ -686,10 +688,18 @@ function openLinkDialog() {
 
 // spaceNote: what happens when a download is bigger than the free space. With Keep free on,
 // downloads pause before the drive fills and carry on once there's room; with it off, the
-// job fails when it starts. listed: the size is only the list's (real one unknown yet).
-function spaceNote(need, plan, listed) {
+// job fails when it starts. Bigger than the whole drive, it can't fit at all. listed: the
+// size is only the list's (real one unknown yet); several: shares, each queued on its own.
+const tooBig = (need, plan) => plan.total != null && need > plan.total;
+function spaceNote(need, plan, listed, several) {
   const keep = plan.min_free_gb || 0, more = fmtBytes(need - plan.free);
   const by = listed ? "By the sizes in your list, that's" : "That's";
+  if (tooBig(need, plan)) {
+    const by2 = fmtBytes(need) === fmtBytes(plan.total) ? `: ${fmtBytes(need - plan.total)} too big` : "";   // a drive-sized disk image
+    return h("div", { class: "note bad" }, `${by} ${fmtBytes(need)}${several ? " in all" : ""}, more than the whole drive ${plan.complete_dir} is on holds (${fmtBytes(plan.total)}${by2}), so ` +
+      (several ? "they can't all be there at once. Queue fewer of them, or" : plan.files === 1 ? "it can't fit there. To download it," : "it can't fit there. Pick less of it on the build's page (Pick systems, or tick folders), or") +
+      " set a download folder on a bigger drive in Settings → Downloads.");
+  }
   return keep > 0
     ? h("div", { class: "note warn" }, `${by} ${more} more than the ${fmtBytes(plan.free)} free in ${plan.complete_dir}. It starts anyway: downloads pause when ${keep} GB is left and carry on once you make room.` +
         (listed ? " Each share's real size shows once it's opened or starts." : ""))
@@ -733,10 +743,10 @@ async function reviewShares(src, done) {
       : `${goneN} of these ${goneN === 1 ? "share is" : "shares are"} gone from your provider (the manifest isn't there any more) and will be left out.`) : null,
     h("div", { class: "facts" },
       h("div", {}, h("div", { class: "k" }, "Shares"), h("div", { class: "v" }, ok.length.toLocaleString())),
-      h("div", {}, h("div", { class: "k" }, "Size"), h("div", { class: "v" }, fmtBytes(size) + (unknown ? " +" : "")),
+      h("div", {}, h("div", { class: "k" }, "Size"), h("div", { class: "v" }, size || !unknown ? fmtBytes(size) + (unknown ? " +" : "") : "—"),
         unknown ? h("div", { class: "faint small" }, `${unknown} not opened yet: their size shows once they start`) : null),
       h("div", {}, h("div", { class: "k" }, "Free space"), h("div", { class: "v" + (over ? " warn" : "") }, plan.free != null ? fmtBytes(plan.free) : "—"))),
-    over ? spaceNote(size, plan, ok.some((it) => it.size_listed)) : null,
+    over ? spaceNote(size, plan, ok.some((it) => it.size_listed), ok.length > 1) : null,
     h("div", {}, h("div", { class: "k2" }, "Files go to"), list),
     // archives and files already there are rarely changed: under Options, which says what they're set to
     h("details", { class: "more opts" }, h("summary", {}, "Options · ", optSum),
@@ -749,7 +759,8 @@ async function reviewShares(src, done) {
           choice("xexist", existing, [["skip", "Skip them", "A file that's there counts as done. One that's changed since (a game list the front-end rewrote, settings you edited) is kept as it is."],
             ["verify", "Check them first", "Compare each one's SHA-256 with the share and download only what differs: a changed one is replaced."],
             ["redownload", "Download everything again", "Overwrite what is there."]], (v) => { existing = v; showOpt(); })) : null)),
-  ], actions: !ok.length ? [{ label: "Close" }] : [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : ok.length === 1 ? "Queue download" : `Queue ${ok.length} downloads`, kind: "primary", run: async () => {
+  ], actions: !ok.length ? [{ label: "Close" }] : ok.length === 1 && !unknown && tooBig(size, plan) ? [{ label: "Close" }]
+    : [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : ok.length === 1 ? "Queue download" : `Queue ${ok.length} downloads`, kind: "primary", run: async () => {
     const body = { extract: mode, existing };
     const r = src.ids ? await api("/catalog/download", { body: { ...body, ids: ok.map((it) => it.id) } }) : await api("/jobs", { body: { ...body, text: ok.map((it) => it.link).join("\n") } });
     toast(`Queued ${r.jobs.length} download${r.jobs.length === 1 ? "" : "s"}` + (r.errors.length ? ` · ${r.errors.length} not queued: ${r.errors[0]}` : ""), r.errors.length ? "" : "ok",
@@ -932,7 +943,8 @@ async function pageCatalog() {
     if (j && j.state === "failed") return h("span", { title: j.detail || "" }, stateChip("failed"));   // the last try failed: say so first
     const showBtn = j && SESSION.local ? h("button", { class: "btn xs ghost icon", title: "Show in folder", onclick: () => revealJob(j.id) }, icon("folder")) : null;
     if (g && g.complete) return h("span", { class: "nowrap" }, h("span", { class: "chip ok", title: "Every file of this share has been downloaded" }, icon("check"), "downloaded"), showBtn);
-    if (g && g.files) return h("span", { class: "nowrap" }, h("span", { class: "chip plain", title: "Part of this share is in your download folder" }, g.of ? `${g.files.toLocaleString()} of ${g.of.toLocaleString()} files on disk` : `${g.files.toLocaleString()} files on disk`), showBtn);
+    if (g && g.files) { const n = g.files.toLocaleString() + (g.more ? "+" : "");
+      return h("span", { class: "nowrap" }, h("span", { class: "chip plain", title: "Part of this share is in your download folder" }, g.of ? `${n} of ${g.of.toLocaleString()} files on disk` : `${n} files on disk`), showBtn); }
     if (j) return h("span", { title: j.detail || "" }, stateChip(j.state));
     return h("span", { class: "faint" }, "—");
   }
@@ -957,7 +969,7 @@ async function pageCatalog() {
   }
 
   function sizeCell(e) {   // one line: the share's own size once opened (files in the tooltip), else the list's
-    return e.share ? h("span", { title: `${e.share.files.toLocaleString()} files` + (e.listed ? ` · listed as ${e.listed}` : "") }, fmtBytes(e.share.size))
+    return e.share ? h("span", { title: nOf(e.share.files, "file") + (e.listed ? ` · listed as ${e.listed}` : "") }, fmtBytes(e.share.size))
       : e.listed ? h("span", { class: "faint", title: "The size the list gives; the share's own size shows once it has been opened" }, e.listed) : null;
   }
 
@@ -1255,7 +1267,7 @@ async function pageSearch() {
     h("div", { class: "body" }, sh.hits.map((x) => h("div", { class: "sr-hit" },
       h("a", { href: "#", title: "Open the share here", onclick: (ev) => { ev.preventDefault(); go(sh, x.folder ? x.path : x.in); } }, icon(x.folder ? "folder" : "file"), h("span", {}, x.name)),
       h("span", { class: "faint small mono path" }, x.folder ? x.path : x.in || "/"),
-      h("span", { class: "muted small right nowrap" }, x.folder ? `${(x.count || 0).toLocaleString()} files · ${fmtBytes(x.size)}` : fmtBytes(x.size)))),
+      h("span", { class: "muted small right nowrap" }, x.folder ? `${nOf(x.count, "file")} · ${fmtBytes(x.size)}` : fmtBytes(x.size)))),
       sh.files + sh.folders > sh.hits.length ? h("div", { class: "faint small", style: { marginTop: "6px" } },
         `…and ${(sh.files + sh.folders - sh.hits.length).toLocaleString()} more: `, h("a", { href: "#", onclick: (ev) => { ev.preventDefault(); go(sh, ""); } }, "open the share"), " and search there for all of them.") : null));
 
@@ -1399,11 +1411,12 @@ async function reviewDownload(s, sel, done, more = {}) {
   let haveTimer = null, haveSeq = 0, allThere = false, queueBtn = null;
   const nothingNote = h("div", { class: "note ok-note hidden" });
   // space: the size against free space, less what's already on disk once that's counted
-  let haveBytes = 0, haveFiles = 0, over = false;
+  let haveBytes = 0, haveFiles = 0, over = false, cantFit = false;
   const spaceBox = h("div"), freeV = h("div", { class: "v" }, plan.free != null ? fmtBytes(plan.free) : "—");
   const showSpace = () => {
     const need = plan.size - (existing === "skip" ? haveBytes : 0);
     over = plan.free != null && need > plan.free;
+    cantFit = tooBig(need, plan);
     put(spaceBox, over ? spaceNote(need, plan, false) : null);
     freeV.className = "v" + (over ? " warn" : "");
   };
@@ -1415,7 +1428,7 @@ async function reviewDownload(s, sel, done, more = {}) {
     if (nothing && optsBox) optsBox.open = true;   // the way to check or replace them
     nothingNote.classList.toggle("hidden", !nothing);
     showSpace();
-    if (queueBtn && !lib) { queueBtn.disabled = nothing; queueBtn.textContent = nothing ? "Nothing to download" : over && !plan.min_free_gb ? "Queue anyway" : "Queue download"; }
+    if (queueBtn && !lib) { queueBtn.disabled = nothing || cantFit; queueBtn.textContent = nothing ? "Nothing to download" : cantFit ? "Too big for this drive" : over && !plan.min_free_gb ? "Queue anyway" : "Queue download"; }
   }
   for (const r of haveChoices.querySelectorAll("input")) r.addEventListener("change", showQueue);
   async function countHave() {
@@ -1561,7 +1574,7 @@ async function reviewDownload(s, sel, done, more = {}) {
     saveTo ? h("div", { class: "form tight" }, h("label", { class: "k" }, "Save to"), saveTo) : null,
     folderPart, libPart,
     plan.active_jobs && plan.active_jobs.length ? h("div", { class: "note" }, `Another download from this share is ${plan.active_jobs[0].state}: this one starts when it finishes.`) : null,
-  ], actions: [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : "Queue download", kind: "primary", ref: (b) => { queueBtn = b; if (lib) showTarget(); }, run: async () => {
+  ], actions: [{ label: "Cancel" }, { label: over && !plan.min_free_gb ? "Queue anyway" : "Queue download", kind: "primary", ref: (b) => { queueBtn = b; if (lib) showTarget(); else showQueue(); }, run: async () => {
     // what's there already is skipped: the job (and this) shows what it adds, not the whole pick again
     const skipped = !lib && existing === "skip" ? { already: haveBytes, already_files: haveFiles } : {};
     const body = lib ? { ...(sel || {}), library: lib, label: more.label, one_per_game: one } : { ...(sel || {}), name: name.value.trim(), extract: mode, existing, label: more.label, one_per_game: one, ...skipped };
@@ -1627,10 +1640,19 @@ async function pickSystemsDialog(s) {
   }
   const base = r.base ? r.base.split("/").pop() : "";
   const fe = r.frontend || base || "the build";
+  // what always comes along: the front-end, by its name ("HyperSpin (its Arcade folder)")
+  const feItself = r.frontend ? `${r.frontend} itself` + (base && base.toLowerCase() !== r.frontend.toLowerCase() ? ` (the ${base} folder)` : "") : `${base || "The build"} itself`;
   const names = (l) => l.length > 3 ? `${l.slice(0, 3).join(", ")} and ${l.length - 3} more` : l.join(", ");
   const usedBy = (e) => names(e.systems.map((f) => (byFolder[f] || {}).name || f.split("/").pop()).concat(e.also || []));
-  const row = (on, onchange, name, sub, n, size) => h("label", {}, h("input", { type: "checkbox", checked: on, onchange }),
-    h("span", { class: "nm" }, name, sub ? h("span", { class: "faint" }, sub) : null), n != null ? h("span", { class: "n" }, n) : null, h("span", { class: "n z" }, fmtBytes(size)));
+  const row = (on, onchange, name, sub, n, size, mark) => h("label", {}, h("input", { type: "checkbox", checked: on, onchange }),
+    h("span", { class: "nm" }, name, mark || null, sub ? h("span", { class: "faint" }, sub) : null), n != null ? h("span", { class: "n" }, n) : null, h("span", { class: "n z" }, fmtBytes(size)));
+  // a system already in the download folder (picked before): all of its games, or some
+  const haveMark = (x) => x.local === "ok" ? h("span", { class: "chip ok plain", title: "Its games are in your download folder already: they're skipped" }, "on disk")
+    : x.local === "some" ? h("span", { class: "chip plain", title: `${x.local_files.toLocaleString()} of its ${x.local_of.toLocaleString()} game files are in your download folder already: they're skipped` }, "partly on disk") : null;
+  // what ticking it brings along that's big: the emulator it runs with, when that holds the games (RPCS3's PS3 games)
+  // (one most systems use, RetroArch, isn't said on each of them)
+  const brings = (f) => { const big = runsOf(f).filter((e) => e.size >= 1e9 && ((e.runs || []).length || e.systems.length) <= 3);
+    return big.length ? "+" + fmtBytes(big.reduce((a, e) => a + e.size, 0)) + " with " + names(big.map((e) => e.name)) : ""; };
 
   const filt = h("input", { class: "input", type: "search", placeholder: "Filter systems…", oninput: () => drawSystems() });
   const sysBox = h("div", { class: "syspick" }), emuBox = h("div", { class: "syspick short" }), extraBox = h("div", { class: "syspick short" }), sums = h("div");
@@ -1642,12 +1664,17 @@ async function pickSystemsDialog(s) {
     put(sysBox, list.length ? list.map((x) => {
       const own = ownName(x);   // a LaunchBox platform's or HyperSpin system's own name, when it's shown by another
       return row(picked.has(x.folder), (ev) => { pickSystem(x.folder, ev.target.checked); changed(false); },
-        x.name, own.toLowerCase() !== x.name.toLowerCase() ? own : "", `${x.games.toLocaleString()} game${x.games === 1 ? "" : "s"}`, x.size);
+        x.name, [own.toLowerCase() !== x.name.toLowerCase() ? own : "", brings(x.folder)].filter(Boolean).join(" · "), nOf(x.games, "game"), x.size, haveMark(x));
     }) : h("div", { class: "faint small", style: { padding: "8px 11px" } }, "No system matches that."));
   }
+  // the ones the front-end uses first; then the rest (other versions, copies and spares), apart
+  const usedEmu = (e) => !r.emulators_known || e.systems.length || (e.also || []).length;
   function drawEmus() {
-    put(emuBox, r.emulators.map((e) => row(emuOn.has(e.folder), (ev) => { ev.target.checked ? emuOn.add(e.folder) : emuOn.delete(e.folder); auto.delete(e.folder); changed(false); },
-      e.name, r.emulators_known ? (e.systems.length || (e.also || []).length ? "for " + usedBy(e) : `${fe} doesn't use it`) : "", null, e.size)));
+    const emuRow = (e) => row(emuOn.has(e.folder), (ev) => { ev.target.checked ? emuOn.add(e.folder) : emuOn.delete(e.folder); auto.delete(e.folder); changed(false); },
+      e.name, r.emulators_known && usedEmu(e) ? "for " + usedBy(e) : "", null, e.size);
+    const spare = r.emulators.filter((e) => !usedEmu(e));
+    put(emuBox, r.emulators.filter(usedEmu).map(emuRow),
+      spare.length ? h("div", { class: "syspick-sub" }, `${fe} doesn't use these: other versions, copies and spares`) : null, spare.map(emuRow));
   }
   function drawExtras() {
     const ngNames = ng ? (ng.count > 3 ? `${ng.names.slice(0, 3).join(", ")} and ${(ng.count - 3).toLocaleString()} more` : ng.names.join(", ")) : "";
@@ -1663,11 +1690,15 @@ async function pickSystemsDialog(s) {
     for (const e of r.emulators) if (emuOn.has(e.folder)) emu += e.size;
     for (const x of extras) if (extraOn.has(x.folder)) extra += x.size;
     if (ngOn) extra += ng.size;
+    const dl = sys + emu + extra + r.rest;
+    const fit = r.total != null && dl > r.total ? "bad" : r.free != null && dl > r.free ? "warn" : "";
     const cells = [
       h("div", {}, h("div", { class: "k" }, "Systems"), h("div", { class: "v" }, `${picked.size} of ${r.systems.length}`), h("div", { class: "s faint" }, fmtBytes(sys))),
       r.emulators.length ? h("div", {}, h("div", { class: "k" }, "Emulators"), h("div", { class: "v" }, `${emuOn.size} of ${r.emulators.length}`), h("div", { class: "s faint" }, fmtBytes(emu))) : null,
       extras.length || ng ? h("div", {}, h("div", { class: "k" }, "Big folders"), h("div", { class: "v" }, `${extraOn.size + (ngOn ? 1 : 0)} of ${extras.length + (ng ? 1 : 0)}`), h("div", { class: "s faint" }, fmtBytes(extra))) : null,
-      h("div", {}, h("div", { class: "k" }, "Download"), h("div", { class: "v" }, fmtBytes(sys + emu + extra + r.rest)), h("div", { class: "s faint" }, `of ${fmtBytes(r.size)}`)),
+      h("div", {}, h("div", { class: "k" }, "Download"), h("div", { class: "v" + (fit ? " " + fit : "") }, fmtBytes(dl)),
+        h("div", { class: "s faint" }, `of ${fmtBytes(r.size)}` + (r.free != null ? ` · ${fmtBytes(r.free)} free` : "")),
+        fit ? h("div", { class: "s " + fit + "-text", title: "Files already in your download folder are skipped, so it may need less" }, fit === "bad" ? "more than the drive holds" : "more than is free") : null),
     ].filter(Boolean);
     put(sums, h("div", { class: cells.length > 3 ? "facts four" : "facts" }, ...cells));
     go.disabled = !picked.size;
@@ -1690,7 +1721,7 @@ async function pickSystemsDialog(s) {
       .concat(on.map((x) => [x.folder, { folder: true, size: x.size, count: x.files }]))
       .concat(ngOn ? [["Systems with no games here", { folder: true, size: ng.size, count: ng.files }]] : [])
       .concat(biosOn().length ? [["Their BIOS files", { folder: true, size: biosOn().reduce((a, b) => a + b.size, 0), count: biosOn().reduce((a, b) => a + b.files, 0) }]] : [])
-      .concat([[`${base || "The build"} itself and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
+      .concat([[`${feItself} and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
     go.disabled = true;
     put(go, h("span", { class: "spin" }), " Working out the files…");
     reviewDownload(s, sel, () => close(), { picked: items }).catch(fail).finally(() => { reviewing = false; go.textContent = "Review & download…"; go.disabled = !picked.size; });
@@ -1699,7 +1730,7 @@ async function pickSystemsDialog(s) {
   drawSystems(); drawEmus(); drawExtras();
   put(box,
     h("div", { class: "muted" }, `Each system comes with its games, artwork, videos, manuals and game list${bios.length ? ", and the BIOS files it uses" : ""}. `,
-      `${base || "The build"} itself and the rest (themes, playlists, ${bios.length ? "BIOS files not matched to a system" : "BIOS files"}: ${fmtBytes(r.rest)}) always come along. Nothing else does unless you tick it.`),
+      `${feItself} and the rest (themes, playlists, ${bios.length ? "BIOS files not matched to a system" : "BIOS files"}: ${fmtBytes(r.rest)}) always come along. Nothing else does unless you tick it.`),
     sums,   // in view while ticking: the lists scroll in their own boxes
     h("div", { class: "syspick-head" }, filt, h("button", { class: "btn sm", type: "button", onclick: () => setAll(true) }, "All"), h("button", { class: "btn sm", type: "button", onclick: () => setAll(false) }, "None")),
     sysBox,
@@ -1822,11 +1853,13 @@ async function renderShare(s, path) {
     [["name", "Name"], ["size-desc", "Largest first"], ["size-asc", "Smallest first"]].map(([v, l]) => h("option", { value: v, selected: ssort === v }, l)));
   const thName = h("th", { class: "sortable", title: "Sort by name", onclick: () => setSort("name") }, "Name", h("span", { class: "arrow" }));
   const thSize = h("th", { class: "sortable right", title: "Sort by size", onclick: () => setSort(ssort === "size-desc" ? "size-asc" : "size-desc") }, "Size", h("span", { class: "arrow" }));
+  let bestFirst = false;   // a Games or BIOS search: its results are the best matches first, whatever the sort
   function showSort() {
     sortSel.value = ssort;
-    thName.classList.toggle("sorted", ssort === "name"); thSize.classList.toggle("sorted", ssort !== "name");
-    thName.querySelector(".arrow").textContent = ssort === "name" ? " ↓" : "";
-    thSize.querySelector(".arrow").textContent = ssort === "size-desc" ? " ↓" : ssort === "size-asc" ? " ↑" : "";
+    thName.classList.toggle("sorted", !bestFirst && ssort === "name"); thSize.classList.toggle("sorted", !bestFirst && ssort !== "name");
+    thName.querySelector(".arrow").textContent = bestFirst ? "" : ssort === "name" ? " ↓" : "";
+    thSize.querySelector(".arrow").textContent = bestFirst ? "" : ssort === "size-desc" ? " ↓" : ssort === "size-asc" ? " ↑" : "";
+    thName.title = bestFirst ? "Best matches first" : "Sort by name";
   }
   function setSort(v) {
     ssort = v; store.set("share.sort", v); showSort();
@@ -1932,7 +1965,7 @@ async function renderShare(s, path) {
     if (!atTop) return put(summary, listNote);   // in a folder: the folder is the subject
     put(summary, listNote, h("div", { class: "sum-line" },
       h("b", {}, fmtBytes(info.size)), cat && cat.listed ? h("span", { class: "faint" }, `(listed as ${cat.listed})`) : null,
-      h("span", {}, `${(info.files || 0).toLocaleString()} files`), avail, h("span", { class: "grow" }),
+      h("span", {}, nOf(info.files, "file")), avail, h("span", { class: "grow" }),
       h("button", { class: "btn sm ghost adv", "aria-expanded": detailsOpen ? "true" : "false", onclick: () => { detailsOpen = !detailsOpen; store.set("sharedetails", detailsOpen); renderSummary(); } }, icon("info"), detailsOpen ? "Hide details" : "Details")),
     sysChips,
     detailsOpen ? h("div", { class: "cards adv" },
@@ -2099,8 +2132,12 @@ async function renderShare(s, path) {
       h("td", {}, h("div", { class: "name-cell folder" }, icon("folder"), h("div", { class: "nmwrap" },
         h("a", { class: "nm", href: "#", onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); goFolder(d.path); } }, d.name), kindChip(d), sub))),
       h("td", { class: "right nowrap" }, fmtBytes(d.size)), h("td", { class: "muted nowrap" }, `${d.count.toLocaleString()} file${d.count === 1 ? "" : "s"}`,
-        d.local ? [" ", h("span", { class: "chip ok plain", title: "This folder is in your download folder" }, "on disk")] : null, " ", note), h("td", { class: "act" }));
+        d.local ? [" ", folderChip(d)] : null, " ", note), h("td", { class: "act" }));
   }
+  // how much of a folder is in the download folder: all of it, or how many of its files
+  const folderChip = (d) => d.local === "ok" ? h("span", { class: "chip ok plain", title: "All of this folder's files are in your download folder" }, "on disk")
+    : d.local === "some" ? h("span", { class: "chip plain", title: `${d.local_files.toLocaleString()}${d.local_more ? " or more" : ""} of its ${d.count.toLocaleString()} files are in your download folder` },
+      `${d.local_files.toLocaleString()}${d.local_more ? "+" : ""} on disk`) : null;
   // in a Games or BIOS search: the game's console, or what the BIOS file is
   const kindChip = (x) => x.system || x.label ? h("span", { class: "chip plain kindchip" }, [x.label, x.system].filter(Boolean).join(" · ")) : null;
   function localChip(f) {
@@ -2120,7 +2157,7 @@ async function renderShare(s, path) {
         h("div", { class: "sub", title: names.join("\n") }, `${names.length} files: ${names.slice(0, 3).join(", ")}${names.length > 3 ? ", …" : ""}`),
         h("a", { class: "sub", href: "#", title: "Open this folder", onclick: (ev) => { ev.preventDefault(); goFolder(g.folder); } }, g.folder)))),
       h("td", { class: "right nowrap" }, fmtBytes(g.size)),
-      h("td", { class: "nowrap" }, g.parts.every((x) => x.local === "ok" || x.local === true) ? localChip({ local: "ok" }) : null),
+      h("td", { class: "nowrap" }, g.parts.every((x) => x.local === "ok") ? localChip({ local: "ok" }) : null),
       h("td", { class: "act" }));
   }
   function fileRow(f, inSearch) {
@@ -2144,7 +2181,7 @@ async function renderShare(s, path) {
   function renderFoot() {
     const t = lst.t;
     put(foot, h("span", {}, `${t.folders.length.toLocaleString()} folder${t.folders.length === 1 ? "" : "s"}, ${t.file_total.toLocaleString()} file${t.file_total === 1 ? "" : "s"} here`),
-      h("span", {}, `${fmtBytes(t.size)} in this folder (${t.count.toLocaleString()} files in all)`),
+      h("span", {}, `${fmtBytes(t.size)} in this folder (${nOf(t.count, "file")} in all)`),
       t.truncated ? [h("span", { class: "muted" }, `showing ${lst.files.length.toLocaleString()}`),
         h("button", { class: "btn sm", onclick: () => load(true) }, `Load ${Math.min(PAGE, t.file_total - lst.files.length).toLocaleString()} more`)] : null,
       lst.hidden ? h("span", { class: "muted" }, `${lst.hidden.toLocaleString()} you already have hidden`) : null,
@@ -2217,6 +2254,7 @@ async function renderShare(s, path) {
   }
   async function load(more = false) {
     let t;
+    if (bestFirst) { bestFirst = false; showSort(); }   // a folder is in the order chosen
     if (more && moreBusy) return;
     const turn = more ? listTurn : ++listTurn;
     const offset = more ? lst.files.length : 0;
@@ -2286,7 +2324,7 @@ async function renderShare(s, path) {
     listing.classList.remove("hidden"); grid.classList.add("hidden");
     const where = scope ? " in " + leaf : "";
     // what you already have: a file on disk, a folder there, a game with every file there
-    const have = (x) => x.type === "game" ? x.parts.every(have) : x.type === "folder" ? !!x.local : x.local === "ok";
+    const have = (x) => x.type === "game" ? x.parts.every(have) : x.local === "ok";
     const all = r.items ? r.items : [...r.folders.map((d) => ({ ...d, type: "folder" })), ...r.files.map((f) => ({ ...f, type: "file" }))];
     const showing = all.filter((x) => !(hideHave && have(x)));
     const rows = showing.map((x) => x.type === "game" ? gameRow(x) : x.type === "folder" ? folderRow(x, true) : fileRow(x, true));
@@ -2300,6 +2338,7 @@ async function renderShare(s, path) {
     tbody.replaceChildren(...rows);
     const n = (x, w) => `${x.toLocaleString()} ${w}${x === 1 ? "" : "s"}`;
     const ranked = kind === "games" || kind === "bios", shown = all.length;
+    if (bestFirst !== ranked) { bestFirst = ranked; showSort(); }
     put(foot, h("span", {}, kind ? `${n(r.file_matches, kind === "games" ? "game" : kind === "bios" ? "BIOS file" : "file")}${text ? " match" : ""}${where}`
       : `${n(r.file_matches, "file")} and ${n(r.folder_matches, "folder")} match${where}`),
       ranked ? (shown < r.file_matches ? h("span", { class: "muted" }, `showing the best ${shown.toLocaleString()}`) : null)
@@ -2460,7 +2499,7 @@ async function pageActivity() {
         h("td", { class: "nowrap" }, stateChip(j.state), j.warnings && j.warnings.length ? [" ", h("span", { class: "chip warn", title: j.warnings.join("\n") }, `${j.warnings.length} warning${j.warnings.length === 1 ? "" : "s"}`)] : null),
         h("td", { class: "muted", style: { maxWidth: "380px" } }, j.detail || "",
           j.state === "failed" && providerTrouble(j.detail) ? h("div", {}, h("a", { href: "#/settings" }, "Check your Usenet provider settings"), ", then Retry.") : null),
-        h("td", { class: "right nowrap" }, fmtBytes(j.size)), h("td", { class: "nowrap muted" }, ago(j.finished)),
+        h("td", { class: "right nowrap" }, j.size ? fmtBytes(j.size) : h("span", { class: "faint", title: "Not known: the download stopped before its size was" }, "—")), h("td", { class: "nowrap muted" }, ago(j.finished)),
         h("td", { class: "act" },
           j.state !== "completed" ? h("button", { class: "btn sm", title: j.state === "failed" ? "Try again: files already done are kept" : "Carry on from where it stopped", onclick: act(() => api(`/jobs/${j.job_id}/resume`, { body: {} })) }, icon("play"), j.state === "failed" ? "Retry" : "Resume")
             : SESSION.local && j.out_dir ? h("button", { class: "btn sm", title: "Open " + j.out_dir + " in Explorer", onclick: () => revealJob(j.job_id) }, icon("folder"), "Show") : null,
@@ -2791,6 +2830,8 @@ async function pageSetup(parts) {
         : emptyState("server", null, "No provider yet."));
     }
     render();
+    // tested each time this step opens: a failed test isn't forgotten by going back or reloading
+    for (const a of info.accounts) if (a.enabled) testNew(a);
     // imported here, on this page (a route() would leave the connection tests painting a page gone)
     const callout = sabCallout ? h("div", { class: "note callout" }, icon("server"),
       h("span", { class: "grow" }, "SABnzbd is set up on this computer. Import its servers, with their passwords and priorities?"),
@@ -3125,7 +3166,7 @@ async function pageSystem() {
         h("div", { class: "card" }, h("div", { class: "k" }, "Version"), h("div", { class: "v" }, st.version), h("div", { class: "s" }, st.runtime || ("Python " + st.python)),
           h("div", { class: "s credit" }, "Made by ", h("a", { href: "https://github.com/dothiggity", target: "_blank", rel: "noopener" }, "dothiggity"))),
         h("div", { class: "card" }, h("div", { class: "k" }, "Free space"), h("div", { class: "v" }, fmtBytes(st.disk.free)), h("div", { class: "s", title: st.disk.path }, st.disk.path)),
-        h("div", { class: "card" }, h("div", { class: "k" }, "Jobs"), h("div", { class: "v" }, `${st.running} running`), h("div", { class: "s" }, `${st.active} in the queue · ${st.open_shares} shares open`)),
+        h("div", { class: "card" }, h("div", { class: "k" }, "Jobs"), h("div", { class: "v" }, `${st.running} running`), h("div", { class: "s" }, `${st.active} in the queue · ${nOf(st.open_shares, "share")} open`)),
         h("div", { class: "card adv", title: "Go: usnfetch's own data. SQLite & other: the share indexes' working memory and the rest." },
           h("div", { class: "k" }, "Memory"), h("div", { class: "v" }, mem && mem.private ? fmtBytes(mem.private) : "—"),
           h("div", { class: "s" }, mem && mem.private ? `Go ${fmtBytes(mem.go_heap_in_use)} · SQLite & other ${fmtBytes(mem.other || 0)}` : "")),

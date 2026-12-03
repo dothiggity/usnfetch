@@ -368,7 +368,7 @@ func (s *Server) shareGallery(w http.ResponseWriter, r *http.Request) (any, erro
 			if _, art := esArtDirs[strings.ToLower(f.Name)]; art && g.Kind == "es" {
 				continue
 			}
-			fl = append(fl, map[string]any{"name": f.Name, "path": f.Path, "size": f.Size, "count": f.Count, "local": folderThere(ls, roots, f.Path)})
+			fl = append(fl, s.folderJSON(roots, f.Name, f.Path, f.Size, f.Count))
 		}
 	}
 	return map[string]any{"kind": g.Kind, "platform": g.Platform, "items": items, "folders": fl, "matched": matched,

@@ -19,7 +19,7 @@ func (s *Server) systemRoutes() {
 	// what can be picked: the systems, the emulators (and which systems use each, when the
 	// build's front-end says), big folders that go with no system, and what goes with any pick
 	s.api("GET /api/shares/{sid}/systems", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		_, ix, err := s.ready(r.PathValue("sid"))
+		ss, ix, err := s.ready(r.PathValue("sid"))
 		if err != nil {
 			return nil, err
 		}
@@ -32,8 +32,16 @@ func (s *Server) systemRoutes() {
 		}
 		systems := make([]map[string]any, 0, len(pt.Systems))
 		rest, restFiles := pt.Size, pt.Files
+		roots := s.localRoots(ss, ix)
 		for _, sp := range pt.Systems {
-			systems = append(systems, map[string]any{"name": sp.Name, "own": sp.OwnName(), "folder": sp.Folder, "games": sp.Games, "size": sp.Size, "files": sp.Files})
+			m := map[string]any{"name": sp.Name, "own": sp.OwnName(), "folder": sp.Folder, "games": sp.Games, "size": sp.Size, "files": sp.Files}
+			// its games folder in the download folder already, in full or in part (a pick before)
+			if d, _ := ix.Dir(sp.Folder); d != nil {
+				if st, n, _ := s.folderState(roots, sp.Folder, d.Count); st != "" {
+					m["local"], m["local_files"], m["local_of"] = st, n, d.Count
+				}
+			}
+			systems = append(systems, m)
 			rest, restFiles = rest-sp.Size, restFiles-sp.Files
 		}
 		emus := make([]map[string]any, 0, len(pt.Emulators))
@@ -61,9 +69,10 @@ func (s *Server) systemRoutes() {
 			noGames = map[string]any{"names": ng.Names[:min(len(ng.Names), 8)], "count": len(ng.Names), "size": ng.Size, "files": ng.Files}
 			rest, restFiles = rest-ng.Size, restFiles-ng.Files
 		}
+		free, total := diskSpace(s.M.Settings.CompleteDir)
 		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras, "bios": bios, "no_games": noGames,
 			"frontend": pt.Frontend, "emu_dir": pt.EmuDir, "base": pt.Base,
-			"rest": rest, "rest_files": restFiles, "size": pt.Size, "files": pt.Files}, nil
+			"rest": rest, "rest_files": restFiles, "size": pt.Size, "files": pt.Files, "free": free, "total": total}, nil
 	})
 }
 

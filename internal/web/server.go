@@ -70,6 +70,7 @@ type Server struct {
 	bios      listCache[biosSet] // BIOS lists for the BIOS search (bios.go)
 	sels      selCache           // what downloads picked, worked out a moment ago (selcache.go)
 	insideMu  sync.Mutex         // one share's contents worked out at a time (inside.go)
+	tallies   tallies            // how many files each download folder holds, folder by folder (local.go)
 	loginOnce sync.Once
 	loginSlot chan struct{} // one password check at a time (loginTurn)
 }
@@ -919,7 +920,7 @@ func (s *Server) routes() {
 		}
 		dj := make([]map[string]any, 0, len(folders))
 		for _, f := range folders {
-			dj = append(dj, map[string]any{"name": f.Name, "path": f.Path, "size": f.Size, "count": f.Count, "local": folderThere(ls, roots, f.Path)})
+			dj = append(dj, s.folderJSON(roots, f.Name, f.Path, f.Size, f.Count))
 		}
 		out := map[string]any{"path": d.Path, "size": d.Size, "count": d.Count, "folders": dj, "files": fj,
 			"file_total": d.NFiles, "offset": offset, "truncated": int64(offset+len(files)) < d.NFiles}
@@ -1206,8 +1207,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) (any, error) {
 // cover is how much of a share its jobs have downloaded between them.
 type cover struct {
 	ids   []string
-	of    int  // the share's files, as its last planned job counted them
-	whole bool // a download of the whole share completed
+	dirs  []string // the download folders they used (not a library's)
+	of    int      // the share's files, as its last planned job counted them
+	whole bool     // a download of the whole share completed
 }
 
 func (s *Server) catalogList(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -1227,6 +1229,9 @@ func (s *Server) catalogList(w http.ResponseWriter, r *http.Request) (any, error
 			covers[j.Link] = c
 		}
 		c.ids = append(c.ids, j.JobID)
+		if j.Library == "" && j.OutDir != "" {
+			c.dirs = append(c.dirs, j.OutDir)
+		}
 		if j.FileCount != nil && *j.FileCount > c.of {
 			c.of = *j.FileCount
 		}
@@ -1234,19 +1239,43 @@ func (s *Server) catalogList(w http.ResponseWriter, r *http.Request) (any, error
 			c.whole = true
 		}
 	}
-	got := func(link string) any {
-		c := covers[link]
+	infos := s.M.Store.AllShareInfo()
+	// how much of a share is on disk: what its jobs finished, or what its download folder holds
+	// (more, when a job was deleted and its files kept, or the files were put there by hand)
+	got := func(e catalog.Entry) any {
+		c := covers[e.Link]
 		if c == nil {
-			return nil
+			c = &cover{}
 		}
-		files := s.M.Store.DoneDistinct(c.ids)
+		var files int64
+		if len(c.ids) > 0 {
+			files = s.M.Store.DoneDistinct(c.ids)
+		}
+		of := int64(c.of)
+		if n := int64(num(infos[e.Link]["files"], 0)); n > of { // the share's own count, once opened
+			of = n
+		}
+		more := false
+		if s.M.Settings.CompleteDir != "" {
+			for _, d := range append(c.dirs, app.JobOutDir(s.M.Settings, catalog.JobName(e, 90))) {
+				if !isDir(d) {
+					continue
+				}
+				if n, whole, _ := s.tallies.count(d); n > files {
+					files, more = n, !whole
+				}
+			}
+		}
 		if files == 0 && !c.whole {
 			return nil
 		}
-		complete := c.whole || (c.of > 0 && files >= int64(c.of))
-		return map[string]any{"files": files, "of": c.of, "complete": complete}
+		complete := c.whole || (of > 0 && files >= of)
+		g := map[string]any{"files": files, "of": of, "complete": complete}
+		if more && !complete { // the count ran out of time: at least that many
+			g["more"] = true
+		}
+		return g
 	}
-	infos := s.M.Store.AllShareInfo()
 	entries := s.Cat.Snapshot()
 	out := make([]map[string]any, 0, len(entries))
 	sources := map[string]bool{}
@@ -1293,7 +1322,7 @@ func (s *Server) catalogList(w http.ResponseWriter, r *http.Request) (any, error
 		}
 		out = append(out, map[string]any{"id": app.LinkID(e.Link), "link": e.Link, "title": e.Title, "variant": e.Variant, "listed": e.Listed,
 			"listed_size": e.Size, "source": e.Source, "sku": e.SKU, "info": e.Info, "also": also, "added": e.Added,
-			"name": catalog.JobName(e, 90), "job": jv, "share": sh, "health": health, "got": got(e.Link),
+			"name": catalog.JobName(e, 90), "job": jv, "share": sh, "health": health, "got": got(e),
 			"launchers": launchers, "devices": devices, "opened_at": openedAt, "cached": isCached, "inside": infos[e.Link]["inside"]})
 	}
 	type tagCount struct {
@@ -1484,17 +1513,25 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 	}
 	name, nameAuto, top := s.destination(ss, ix, strings.TrimSpace(str(b["name"])))
 	outDir := app.JobOutDir(st, name)
+	// where one of its files lands: a picked system's games (not a folder no one looks in)
 	var example string
+	folderEx := func(p string) string {
+		return app.SafeRelPath(app.StripTop(strings.TrimSuffix(p, "/"), top)) + string(os.PathSeparator) + "…"
+	}
+	for _, p := range sel.folders {
+		if p != "" && !share.Hidden(path.Base(p)) && example == "" {
+			example = folderEx(p)
+		}
+	}
 	switch {
-	case len(sel.folders) > 0 && sel.folders[0] != "":
-		example = app.SafeRelPath(app.StripTop(sel.folders[0], top)) + string(os.PathSeparator) + "…"
-	case len(sel.exact) > 0:
+	case len(sel.order) > 0 && len(sel.order[0]) > 0 && strings.HasSuffix(sel.order[0][0], "/"):
+		example = folderEx(sel.order[0][0])
+	case len(sel.order) > 0 && len(sel.order[0]) > 0:
+		example = app.SafeRelPath(app.StripTop(sel.order[0][0], top))
+	case example == "" && len(sel.exact) > 0:
 		example = app.SafeRelPath(app.StripTop(sel.exact[0], top))
 	}
-	var free any
-	if f, err := app.DiskFree(st.CompleteDir); err == nil {
-		free = f
-	}
+	free, total := diskSpace(st.CompleteDir)
 	// archives: classify the volume-like names per folder, as the extractor will (it reads
 	// every file name of the share: kept a while, for one copy per game turned off and on)
 	key := selKey(ix, b)
@@ -1515,7 +1552,7 @@ func (s *Server) sharePlan(w http.ResponseWriter, r *http.Request) (any, error) 
 			active = append(active, map[string]any{"id": j.JobID, "name": j.Name, "state": j.State})
 		}
 	}
-	return map[string]any{"files": sel.count, "size": sel.size, "free": free, "complete_dir": st.CompleteDir, "sep": string(os.PathSeparator),
+	return map[string]any{"files": sel.count, "size": sel.size, "free": free, "total": total, "complete_dir": st.CompleteDir, "sep": string(os.PathSeparator),
 		"name": name, "name_auto": nameAuto, "out_dir": outDir, "example": example, "top": top,
 		"extract_default": st.DefaultExtractMode(), "delete_archives": st.DeleteArchives, "min_free_gb": st.MinFreeGB, "archives": arc, "single_examples": singles,
 		"active_jobs": active, "install": install, "libraries": libraryList(st),
@@ -1614,7 +1651,7 @@ func (s *Server) shareSearch(w http.ResponseWriter, r *http.Request) (any, error
 	}
 	folders := make([]map[string]any, 0, len(res.Folders))
 	for _, f := range res.Folders {
-		folders = append(folders, map[string]any{"name": f.Name, "path": f.Path, "size": f.Size, "count": f.Count, "local": folderThere(ls, roots, f.Path)})
+		folders = append(folders, s.folderJSON(roots, f.Name, f.Path, f.Size, f.Count))
 	}
 	return map[string]any{"q": q.Get("q"), "path": q.Get("path"), "kind": kind, "folders": folders, "files": files,
 		"folder_matches": res.FolderMatches, "file_matches": res.FileMatches, "ms": time.Since(t0).Milliseconds()}, nil

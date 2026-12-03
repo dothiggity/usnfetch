@@ -98,6 +98,11 @@ type Parts struct {
 // when the build has no such file (or it can't be read without downloading the share's index).
 type ReadFile func(p string, max int64) ([]byte, error)
 
+// notEmulator: folders in an emulators folder that hold what the emulators share, not one of
+// them (RetroBat's saves and shader cache): they come along with the front-end.
+var notEmulator = map[string]bool{"saves": true, "savestates": true, "states": true, "shadercache": true, "shader cache": true,
+	"cache": true, "logs": true, "screenshots": true}
+
 // laidOut: that many of a folder's subfolders (or files) named like systems, of that many,
 // make it a folder laid out one per system.
 func laidOut(matches, of int64) bool {
@@ -302,6 +307,9 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		pt.EmuDir = dirs[emu].path
 		for _, k := range kids[dirs[emu].did] {
 			d := dirs[k]
+			if Hidden(d.name) || notEmulator[strings.ToLower(d.name)] { // with the rest: no one ticks those
+				continue
+			}
 			pt.Emulators = append(pt.Emulators, EmulatorPart{Name: d.name, Folder: d.path, Size: d.size, Files: d.count})
 		}
 		sort.Slice(pt.Emulators, func(i, j int) bool {

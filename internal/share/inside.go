@@ -69,6 +69,14 @@ var systemNames = map[string]string{
 	"gw": "Game & Watch", "gameandwatch": "Game & Watch", "moonlight": "Moonlight", "steam": "Steam", "flash": "Flash", "uzebox": "Uzebox",
 	"snes-msu": "SNES MSU-1", "snes-msu1": "SNES MSU-1", "psx-msu": "PlayStation MSU", "gb-msu": "Game Boy MSU", "segamsu": "Sega MSU",
 	"atomiswave-arcade": "Atomiswave", "hikaru": "Sega Hikaru", "cdi": "CD-i", "cdimono1": "CD-i", "dreamcast-vmu": "Dreamcast VMU",
+	"arcadia": "Arcadia 2001", "astrocde": "Bally Astrocade", "astrocade": "Bally Astrocade", "crvision": "CreatiVision",
+	"prboom": "Doom (PrBoom)", "sonicretro": "Sonic Retro Engine", "c128": "Commodore 128", "vic20": "VIC-20",
+}
+
+// Hidden: a folder no one made to be seen: hidden ones (".uncompressed"), a NAS's ("@eaDir",
+// "#recycle") and Windows' own ("$RECYCLE.BIN", "System Volume Information").
+func Hidden(name string) bool {
+	return name != "" && strings.ContainsRune(".@#$", rune(name[0])) || strings.EqualFold(name, "System Volume Information")
 }
 
 // platformWords: words in LaunchBox platform names ("Nintendo 64", "Sony Playstation 2", "Arcade").
@@ -584,7 +592,7 @@ func (ix *Index) Games() ([]System, []Game, error) {
 	var wg sync.WaitGroup
 	turn := make(chan struct{}, runtime.GOMAXPROCS(0))
 	for i, d := range systems {
-		if mediaDir[strings.ToLower(d.name)] || strings.EqualFold(d.name, "bios") {
+		if mediaDir[strings.ToLower(d.name)] || strings.EqualFold(d.name, "bios") || Hidden(d.name) {
 			continue
 		}
 		wg.Add(1)

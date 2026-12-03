@@ -62,6 +62,29 @@ func TestPartsEdges(t *testing.T) {
 		has(t, pt, []string{"extra Collection"}, []string{"bios Collection/"})
 	})
 
+	// a NAS's folders, saves and a shader cache in the emulators folder aren't emulators (they
+	// come along), and a hidden folder in roms isn't a system
+	t.Run("not emulators or systems", func(t *testing.T) {
+		pt, err := testBuild(t, map[string]int64{
+			"RetroBat/retrobat.exe": 0, "RetroBat/emulationstation/.emulationstation/es_systems.cfg": 0,
+			"RetroBat/roms/snes/Sky Lantern (USA).sfc": 0, "RetroBat/roms/snes/Echo Lagoon (USA).sfc": 0,
+			"RetroBat/roms/n64/Turbo Badger (USA).z64": 0, "RetroBat/roms/n64/Gravity Orchard (USA).z64": 0,
+			"RetroBat/roms/.uncompressed/Moss Engine (USA).sfc": 0,
+			"RetroBat/emulators/snes9x/snes9x.exe":              0, "RetroBat/emulators/@eaDir/x.db": 0, "RetroBat/emulators/saves/a.srm": 0,
+			"RetroBat/emulators/shaderCache/a.bin": 0, "RetroBat/emulators/pcsx2_bak/pcsx2.exe": 0,
+		}).SystemParts(testReader(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		has(t, pt, []string{"emulator RetroBat/emulators/snes9x", "emulator RetroBat/emulators/pcsx2_bak"},
+			[]string{"@eaDir", "emulators/saves", "shaderCache", ".uncompressed"})
+		for _, sp := range pt.Systems {
+			if Hidden(sp.OwnName()) {
+				t.Errorf("system %q", sp.Name)
+			}
+		}
+	})
+
 	// the games in the emulators folder (RetroArch's roms): the systems still have them
 	t.Run("games in the emulators folder", func(t *testing.T) {
 		pt, err := testBuild(t, map[string]int64{

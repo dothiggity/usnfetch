@@ -149,11 +149,8 @@ func (s *Server) planShares(links []string) map[string]any {
 		}
 		items = append(items, it)
 	}
-	var free any
-	if n, err := app.DiskFree(st.CompleteDir); err == nil {
-		free = n
-	}
-	return map[string]any{"items": items, "size": total, "unknown": unknown, "gone": gone, "free": free, "complete_dir": st.CompleteDir,
+	free, drive := diskSpace(st.CompleteDir)
+	return map[string]any{"items": items, "size": total, "unknown": unknown, "gone": gone, "free": free, "total": drive, "complete_dir": st.CompleteDir,
 		"sep":             string(os.PathSeparator),
 		"extract_default": st.DefaultExtractMode(), "delete_archives": st.DeleteArchives, "min_free_gb": st.MinFreeGB}
 }

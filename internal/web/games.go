@@ -202,8 +202,9 @@ func (s *Server) shareKindSearch(ss *session, ix *share.Index, kind, q, scope st
 		return fj
 	}
 	folderItem := func(p string, size, count int64, h hit) map[string]any {
-		return map[string]any{"type": "folder", "name": path.Base(p), "path": p, "size": size, "count": count,
-			"local": folderThere(ls, roots, p), "system": h.system}
+		m := s.folderJSON(roots, path.Base(p), p, size, count)
+		m["type"], m["system"] = "folder", h.system
+		return m
 	}
 	// in rank order; a game of several files is one item with them all (its parts)
 	items := []map[string]any{}

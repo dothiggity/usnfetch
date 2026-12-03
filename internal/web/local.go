@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"usnfetch/internal/app"
 	"usnfetch/internal/share"
@@ -30,6 +32,17 @@ func (s *Server) destination(ss *session, ix *share.Index, name string) (string,
 		}
 	}
 	return name, auto, top
+}
+
+// diskSpace: the free space and the size of the drive a folder is on (nil when unknown).
+func diskSpace(dir string) (free, total any) {
+	if n, err := app.DiskFree(dir); err == nil {
+		free = n
+	}
+	if n, err := app.DiskTotal(dir); err == nil && n > 0 {
+		total = n
+	}
+	return free, total
 }
 
 func isDir(p string) bool {
@@ -90,7 +103,7 @@ func localPath(r app.OutputRoot, sharePath string) string {
 	return filepath.Join(r.Dir, app.SafeRelPath(app.StripTop(sharePath, r.Strip)))
 }
 
-var localRank = map[string]int{"": 0, "differs": 1, "partial": 2, "ok": 3}
+var localRank = map[string]int{"": 0, "differs": 1, "partial": 2, "some": 2, "ok": 3}
 
 // fileState: "ok" (in place), "partial" (a download of it is under way or stopped),
 // "differs" (a file of that name but another size: changed since, a download keeps it), "" (not there).
@@ -124,14 +137,152 @@ func fileState(ls listings, roots []app.OutputRoot, sharePath string, size int64
 
 func hasKey(m map[string]int64, k string) bool { _, ok := m[k]; return ok }
 
-func folderThere(ls listings, roots []app.OutputRoot, sharePath string) bool {
-	for _, r := range roots {
-		p := localPath(r, sharePath)
-		if m := ls.get(filepath.Dir(p)); m != nil && hasKey(m, strings.ToLower(filepath.Base(p))) && m[strings.ToLower(filepath.Base(p))] < 0 {
-			return true
+// ---- how many files a download folder holds, folder by folder ------------------------
+
+// tally: the files under each folder of one download folder (keys: lower-cased paths),
+// counted in one walk. A file with a checkpoint beside it (still downloading) isn't counted,
+// nor are the checkpoints and temporary files.
+type tally struct {
+	at    time.Time
+	files map[string]int64
+	whole map[string]bool // its whole tree was counted (false: the walk ran out of budget, so files is a floor)
+}
+
+// tallies keeps each download folder's tally for a little while: a build's page lists
+// folder after folder, and the catalog asks about every share it has a folder for.
+type tallies struct {
+	mu sync.Mutex
+	m  map[string]*tally
+}
+
+const (
+	tallyFor    = 30 * time.Second
+	tallyBudget = 400_000 // entries one walk looks at (about 4 s); past that, counts are floors
+)
+
+func tallyKey(dir string) string { return strings.ToLower(filepath.Clean(dir)) }
+
+// count: the files under dir (whole: all of them were counted; false: n is a floor) and
+// whether it's there at all. A fresh count of dir or of a folder it's in is used; otherwise
+// dir is counted now.
+func (ts *tallies) count(dir string) (n int64, whole, there bool) {
+	k := tallyKey(dir)
+	sep := string(filepath.Separator)
+	ts.mu.Lock()
+	for root, t := range ts.m {
+		if time.Since(t.at) >= tallyFor || k != root && !strings.HasPrefix(k, strings.TrimSuffix(root, sep)+sep) {
+			continue
+		}
+		if n, ok := t.files[k]; ok || k == root || t.whole[root] { // (counted in full without it: it isn't there)
+			ts.mu.Unlock()
+			return n, t.whole[k], ok
 		}
 	}
-	return false
+	ts.mu.Unlock()
+	t := countTree(dir, tallyBudget)
+	ts.mu.Lock()
+	if ts.m == nil {
+		ts.m = map[string]*tally{}
+	}
+	for r, old := range ts.m { // the stale ones go
+		if time.Since(old.at) >= tallyFor {
+			delete(ts.m, r)
+		}
+	}
+	ts.m[k] = t
+	ts.mu.Unlock()
+	n, there = t.files[k]
+	return n, t.whole[k], there
+}
+
+// forget drops what was counted (a download finished or files went: the next look counts again).
+func (ts *tallies) forget() {
+	ts.mu.Lock()
+	ts.m = nil
+	ts.mu.Unlock()
+}
+
+func countTree(root string, budget int) *tally {
+	t := &tally{at: time.Now(), files: map[string]int64{}, whole: map[string]bool{}}
+	var walk func(dir string) (int64, bool)
+	walk = func(dir string) (int64, bool) {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return 0, false
+		}
+		budget -= len(ents)
+		var n int64
+		whole := true
+		names := map[string]bool{}
+		var partial []string
+		for _, e := range ents {
+			name := strings.ToLower(e.Name())
+			switch {
+			case e.IsDir():
+				if budget <= 0 {
+					whole = false
+					continue
+				}
+				m, w := walk(filepath.Join(dir, e.Name()))
+				n += m
+				whole = whole && w
+			case !e.Type().IsRegular():
+			case strings.HasSuffix(name, ".usnfetch"):
+				partial = append(partial, strings.TrimSuffix(name, ".usnfetch"))
+			case strings.HasSuffix(name, ".usnfetch.tmp"), strings.HasSuffix(name, ".usnfetch-part"):
+			default:
+				n++
+				names[name] = true
+			}
+		}
+		for _, p := range partial {
+			if names[p] {
+				n--
+			}
+		}
+		t.files[tallyKey(dir)], t.whole[tallyKey(dir)] = n, whole
+		return n, whole
+	}
+	walk(root)
+	return t
+}
+
+// folderState says how much of a share folder (of count files) is in the download folder:
+// "ok" when it's all there (as many files under it as the share has), "some" with how many
+// when only part of it is (more: that many at least, the count ran out of time), "" when none.
+func (s *Server) folderState(roots []app.OutputRoot, sharePath string, count int64) (state string, files int64, more bool) {
+	for _, r := range roots {
+		n, whole, there := s.tallies.count(localPath(r, sharePath))
+		if !there {
+			continue
+		}
+		st := "some"
+		switch {
+		case n >= count:
+			st = "ok"
+		case n == 0:
+			continue
+		}
+		if localRank[st] > localRank[state] || st == state && n > files {
+			state, files, more = st, n, !whole
+		}
+	}
+	if state == "ok" {
+		more = false
+	}
+	return state, files, more
+}
+
+// folderJSON: a share folder as the page lists it, with how much of it is on disk.
+func (s *Server) folderJSON(roots []app.OutputRoot, name, sharePath string, size, count int64) map[string]any {
+	m := map[string]any{"name": name, "path": sharePath, "size": size, "count": count}
+	if st, n, more := s.folderState(roots, sharePath, count); st != "" {
+		m["local"], m["local_files"] = st, n
+		if more {
+			m["local_more"] = true
+		}
+	}
+	return m
 }
 
 // shareOnDisk counts how much of a selection is already in the folder a download with
