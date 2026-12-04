@@ -229,7 +229,7 @@ func countTree(root string, budget int) *tally {
 			case !e.Type().IsRegular():
 			case strings.HasSuffix(name, ".usnfetch"):
 				partial = append(partial, strings.TrimSuffix(name, ".usnfetch"))
-			case strings.HasSuffix(name, ".usnfetch.tmp"), strings.HasSuffix(name, ".usnfetch-part"):
+			case strings.HasSuffix(name, ".usnfetch.tmp"), strings.HasSuffix(name, ".usnfetch-part"), strings.HasSuffix(name, ".usnfetch-copy"):
 			default:
 				n++
 				names[name] = true

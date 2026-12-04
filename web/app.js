@@ -351,13 +351,15 @@ function announceFinished(s) {
   if (seenFinished == null) { seenFinished = newest; return; }   // first look: old news
   const fresh = recent.filter((x) => x.finished > seenFinished).reverse();
   const view = onActivity() ? null : { label: "View", href: "#/activity" };   // (on Activity they're right there)
-  // several at once (a provider gone fails the lot): one toast for them, not a stack
+  // several at once (a provider gone fails the lot): one toast for them, not a stack. The
+  // status has the last few only: when all of them are new, there may be more
+  const more = recent.length >= 6 && fresh.length === recent.length;
   for (const ok of [true, false]) {
     const list = fresh.filter((j) => j.state === (ok ? "completed" : "failed"));
     if (!list.length) continue;
-    const j = list[0], one = list.length === 1;
+    const j = list[0], one = list.length === 1 && !more;
     const why = !ok && j.detail && list.every((x) => x.detail === j.detail) ? j.detail : "";
-    const head = one ? `${ok ? "Finished" : "Failed"}: ${jobLabel(j)}` : `${list.length} downloads ${ok ? "finished" : "failed"}`;
+    const head = one ? `${ok ? "Finished" : "Failed"}: ${jobLabel(j)}` : `${list.length}${more ? " or more" : ""} downloads ${ok ? "finished" : "failed"}`;
     toast(head + (why ? " — " + why : ""), ok ? "ok" : "bad", view);
     browserNotify(one ? `Download ${ok ? "finished" : "failed"}` : head, (one ? jobLabel(j) : list.map((x) => jobLabel(x)).join(", ")) + (why ? ": " + why : ""));
   }

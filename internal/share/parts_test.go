@@ -226,6 +226,7 @@ func TestPartsHyperSpin(t *testing.T) {
 		// the main menu's video of each system goes with it; one of a menu with no games here doesn't come with every pick
 		"Arcade/Media/Main Menu/Video/Nintendo 64.mp4": 0, "Arcade/Media/Main Menu/Video/Old Adverts.mp4": 0, "Arcade/Media/Main Menu/Video/Sony Playstation 2.mp4": 0,
 		"Arcade/Media/Main Menu/Video/Override Transitions/a.mp4": 0, "Arcade/Media/Main Menu/Sound/Wheel Click.mp3": 0,
+		"Arcade/Media/Main Menu/Video/default.mp4": 0, // HyperSpin's own: no system's, and not one with no games here
 		"Arcade/RocketLauncher/RocketLauncher.exe": 0, "Arcade/RocketLauncher/Settings/Global Emulators.ini": 0,
 		"Arcade/RocketLauncher/Settings/Nintendo 64/Emulators.ini": 0, "Arcade/RocketLauncher/Settings/Sony Playstation 2/Emulators.ini": 0,
 		"Arcade/RocketLauncher/Media/Bezels/Nintendo 64/bezel.png": 0, "Arcade/RocketLauncher/Media/Bezels/Sony Playstation 2/bezel.png": 0,

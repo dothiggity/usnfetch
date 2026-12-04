@@ -355,6 +355,7 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		}
 	}
 	pt.Frontend, pt.Base = ix.frontend(dirs, kids, at, gamesAt)
+	pt.LeftOut = leftOut(pt, tree{dirs, kids, at})
 
 	// the emulators folder: beside the games or above them, not in a system's (the largest, if more)
 	emu := -1
@@ -426,6 +427,27 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 			}
 		}
 	}
+	// LaunchBox: a platform whose games folder is named otherwise, and that Platforms.xml
+	// doesn't point at (no Folder, or a whole path), is that system all the same when its name
+	// is another for the same console ("Nintendo Entertainment System", games in Games/NES)
+	byConsole := func(n string) bool {
+		l := strings.ToLower(n)
+		if _, ok := byKey[l]; ok {
+			return true
+		}
+		for i, sp := range pt.Systems {
+			if strings.EqualFold(SystemName(n), sp.Name) {
+				byKey[l] = i
+				return true
+			}
+		}
+		return false
+	}
+	if pt.Frontend == LaunchBox {
+		for _, n := range fe.names {
+			byConsole(n)
+		}
+	}
 	if fe.uses != nil {
 		pt.UsesKnown = true
 		for i := range pt.Emulators {
@@ -470,13 +492,15 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 			}
 		}
 	}
-	if pt.Frontend == LaunchBox {
+	if pt.Frontend == LaunchBox && len(fe.names) > 0 { // (without its platform list, gone can't be told from named otherwise)
 		gone, err := ix.launchBoxGone(pt, tree{dirs, kids, at}, byKey, idle)
 		if err != nil {
 			return nil, false, err
 		}
 		for l, n := range gone {
-			idle[l] = n
+			if !byConsole(n) {
+				idle[l] = n
+			}
 		}
 	}
 	for r := range roots {
@@ -511,13 +535,30 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		pt.NoGames.add(strings.ToLower(d.name), d.path, true, d.size, d.count)
 		idleSize[strings.ToLower(d.name)] += d.size
 	}
+	// a BIOS folder is never cut up by system: its files and folders go with the systems that
+	// use them (biosParts), one often with several (neogeo.zip with every arcade system)
+	inBios := func(p string) bool {
+		for q := p; q != ""; q = parentOf(q) {
+			if biosFolder(q) {
+				return true
+			}
+		}
+		return false
+	}
+	left := map[string]bool{} // never part of a pick, and nothing in them goes with a system
+	for _, f := range pt.LeftOut.Folders {
+		left[f] = true
+	}
 	var lists []int   // folders whose own files might be laid out one per system
 	var visited []int // folders that go with no system (some of what's in them might)
 	var visit func(i int)
 	visit = func(i int) {
 		d := dirs[i]
+		if left[d.path] {
+			return
+		}
 		visited = append(visited, i)
-		if d.nfiles >= 2 && d.nfiles <= 5000 {
+		if d.nfiles >= 2 && d.nfiles <= 5000 && !inBios(d.path) {
 			lists = append(lists, i)
 		}
 		ks := kids[d.did]
@@ -546,7 +587,7 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 				}
 			}
 		}
-		perSystem := own > 0 && laidOutIn(d.path, pt.Base, m, int64(len(ks)))
+		perSystem := own > 0 && !inBios(d.path) && laidOutIn(d.path, pt.Base, m, int64(len(ks)))
 		for _, k := range ks {
 			l := strings.ToLower(dirs[k].name)
 			sys, ok := byKey[l]
@@ -578,7 +619,6 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	for i, n := range ng.Names { // as the front-end names it
 		ng.Names[i] = shown[n]
 	}
-	pt.LeftOut = leftOut(pt, tree{dirs, kids, at}, visited)
 	if pt.Extras, pt.ExtraWith, err = ix.extras(pt, dirs, kids, visited); err != nil {
 		return nil, false, err
 	}
@@ -632,7 +672,7 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 					hits[did] = map[string]int{}
 				}
 				hits[did][name.String] = sys
-			} else if ext != "" && mainMenu(in[did].path) {
+			} else if ext != "" && mainMenu(in[did].path) && !hyperSpinOwn[stem] { // (its default theme is its own)
 				others[did] = append(others[did], name.String)
 			}
 		}
@@ -801,20 +841,16 @@ func (ix *Index) launchBoxGone(pt *Parts, t tree, byKey map[string]int, idle map
 // updates, backups of its lists, its logs, and its image cache (made again as it's used).
 var launchBoxLeftOut = []string{"Updates", "Backups", "Logs", "Images/Cache-LB", "Images/Cache-BB"}
 
-// leftOut: what of the front-end's own a pick never takes (LeftOut), of what goes with no
-// system (visited).
-func leftOut(pt *Parts, t tree, visited []int) LeftOut {
+// leftOut: what of the front-end's own a pick never takes (LeftOut). Worked out before the
+// build is cut up by system, which then leaves these alone; not one holding a system's games.
+func leftOut(pt *Parts, t tree) LeftOut {
 	var lo LeftOut
 	if pt.Frontend != LaunchBox {
 		return lo
 	}
-	rest := map[string]bool{}
-	for _, i := range visited {
-		rest[t.dirs[i].path] = true
-	}
 	for _, rel := range launchBoxLeftOut {
 		p, ok := t.find(path.Join(pt.Base, rel))
-		if !ok || !rest[p] {
+		if !ok || slices.ContainsFunc(pt.Systems, func(sp SystemPart) bool { return within(homeOf(sp.System), p) }) {
 			continue
 		}
 		d := t.dirs[t.at[p]]
@@ -869,6 +905,15 @@ func (ix *Index) extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []
 			media[strings.ToLower(path.Join(pt.Base, m))] = true
 		}
 	}
+	hasBios := func(i int) bool { // folder i is a BIOS folder or holds one
+		for queue := []int{i}; len(queue) > 0; queue = queue[1:] {
+			if biosFolder(dirs[queue[0]].path) {
+				return true
+			}
+			queue = append(queue, kids[dirs[queue[0]].did]...)
+		}
+		return false
+	}
 	least := max(10e9, pt.Size/200)
 	var out []ExtraPart
 	var with []ExtraWith
@@ -892,7 +937,7 @@ func (ix *Index) extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []
 				if err := offer(k); err != nil {
 					return err
 				}
-			case biosFolder(d.path): // its BIOS files go with the systems that use them
+			case hasBios(k): // its BIOS files go with the systems that use them
 				w.Size, w.Files = w.Size-d.size, w.Files-d.count
 			default:
 				w.Dirs = append(w.Dirs, d.path)

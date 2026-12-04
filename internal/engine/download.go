@@ -79,15 +79,17 @@ func (b *Bitmap) Reset() {
 	b.mu.Unlock()
 }
 
-// Save writes the checkpoint now, whether or not anything changed. It isn't synced (a small
-// file had three syncs to wait for): it claims nothing that isn't on the disk already, so a
-// crash can only cost progress, and a checkpoint left unreadable starts the file again.
+// Save writes the checkpoint now, whether or not anything changed. An empty one isn't synced
+// (a small file had three syncs to wait for): it claims nothing, and one left unreadable by a
+// crash just starts the file again. One with segments done is (a resumed file's): it takes
+// the place of the synced one, and losing it would start a big file over.
 func (b *Bitmap) Save() error {
 	b.mu.Lock()
 	data := append([]byte(nil), b.bits...)
+	durable := b.done > 0
 	b.dirty = false
 	b.mu.Unlock()
-	return b.write(data, false)
+	return b.write(data, durable)
 }
 
 func (b *Bitmap) Flush() error { return b.FlushAfter(nil) }

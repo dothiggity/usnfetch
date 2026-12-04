@@ -220,7 +220,11 @@ func launchBoxPlatforms(pt *Parts, data []byte) (aliases map[string]string, name
 				continue
 			}
 			names = append(names, p.Name)
-			if f := winPath(pt.Base, p.Folder); f != "" {
+			f := winPath(pt.Base, p.Folder)
+			if f == "" { // a whole path, from the computer it was set up on: the end of it ("D:\LaunchBox\Games\NES")
+				f = endsLike(pt, p.Folder)
+			}
+			if f != "" {
 				for _, sp := range pt.Systems {
 					if strings.EqualFold(sp.Folder, f) && !strings.EqualFold(path.Base(sp.Folder), p.Name) {
 						out[p.Name] = sp.Folder
@@ -230,6 +234,22 @@ func launchBoxPlatforms(pt *Parts, data []byte) (aliases map[string]string, name
 		}
 	}
 	return out, names
+}
+
+// endsLike: the system whose games folder a whole path ends with, as it is in the front-end's
+// folder ("Games/NES" for "D:\LaunchBox\Games\NES"); "" if none.
+func endsLike(pt *Parts, p string) string {
+	p = strings.ToLower(strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "/"))
+	if p == "" {
+		return ""
+	}
+	for _, sp := range pt.Systems {
+		rel := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(sp.Folder, pt.Base), "/"))
+		if rel != "" && strings.HasSuffix(p, "/"+rel) {
+			return sp.Folder
+		}
+	}
+	return ""
 }
 
 // launchBoxUses: which systems use each emulator, from LaunchBox's Data/Emulators.xml (nil
