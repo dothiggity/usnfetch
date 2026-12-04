@@ -16,8 +16,8 @@ import (
 // (a file known by no name, a folder named for nothing, or for a system the build doesn't
 // have) stays with the rest, so every pick has it.
 
-// arcadeSystems: systems the arcade emulators (MAME, FinalBurn) and their BIOS sets serve.
-var arcadeSystems = []string{"Arcade", "MAME", "FinalBurn Neo", "FinalBurn Alpha", "Neo Geo", "CPS-1", "CPS-2", "CPS-3",
+// arcadeFamily: systems the arcade emulators (MAME, FinalBurn) and their BIOS sets serve.
+var arcadeFamily = []string{"Arcade", "MAME", "FinalBurn Neo", "FinalBurn Alpha", "Neo Geo", "CPS-1", "CPS-2", "CPS-3",
 	"NAOMI", "NAOMI 2", "Atomiswave", "Sega ST-V", "Sega Model 1"}
 
 // biosAlso: other systems a system's BIOS serves (as SystemName names them).
@@ -55,8 +55,8 @@ func biosUsers(system, file string) func(name string) bool {
 	add(system)
 	add(biosAlso[system]...)
 	add(biosFileAlso[strings.ToLower(file)]...)
-	if slices.Contains(arcadeSystems, system) {
-		add(arcadeSystems...)
+	if slices.Contains(arcadeFamily, system) {
+		add(arcadeFamily...)
 	}
 	family := "" // the start of every name in the family
 	switch l := strings.ToLower(system); {
