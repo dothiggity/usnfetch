@@ -103,7 +103,7 @@ func frontendInfo(pt *Parts, t tree, read ReadFile) feInfo {
 	switch pt.Frontend {
 	case LaunchBox:
 		if b := get(path.Join(pt.Base, "Data", "Platforms.xml"), 64<<20); b != nil {
-			fe.aliases = launchBoxAliases(pt, b)
+			fe.aliases, fe.names = launchBoxPlatforms(pt, b)
 		}
 		if len(pt.Emulators) > 0 {
 			if b := get(path.Join(pt.Base, "Data", "Emulators.xml"), 64<<20); b != nil {
@@ -197,10 +197,11 @@ func addUse(uses map[string][]string, emu, sys string) {
 	uses[emu] = append(uses[emu], sys)
 }
 
-// launchBoxAliases: platforms whose games folder (Data/Platforms.xml) is one of the build's
-// systems but named otherwise: "Arcade (MAME)", its games in Games\Arcade. Its artwork,
-// videos and manuals are in folders named for the platform.
-func launchBoxAliases(pt *Parts, data []byte) map[string]string {
+// launchBoxPlatforms reads Data/Platforms.xml: every platform's name (names), and those whose
+// games folder is one of the build's systems but named otherwise (aliases: "Arcade (MAME)",
+// its games in Games\Arcade). A platform's artwork, videos and manuals are in folders named
+// for it; one with no games here has them all the same.
+func launchBoxPlatforms(pt *Parts, data []byte) (aliases map[string]string, names []string) {
 	type platform struct {
 		Name   string `xml:"Name"`
 		Folder string `xml:"Folder"`
@@ -218,6 +219,7 @@ func launchBoxAliases(pt *Parts, data []byte) map[string]string {
 			if dec.DecodeElement(&p, &se) != nil || p.Name == "" {
 				continue
 			}
+			names = append(names, p.Name)
 			if f := winPath(pt.Base, p.Folder); f != "" {
 				for _, sp := range pt.Systems {
 					if strings.EqualFold(sp.Folder, f) && !strings.EqualFold(path.Base(sp.Folder), p.Name) {
@@ -227,7 +229,7 @@ func launchBoxAliases(pt *Parts, data []byte) map[string]string {
 			}
 		}
 	}
-	return out
+	return out, names
 }
 
 // launchBoxUses: which systems use each emulator, from LaunchBox's Data/Emulators.xml (nil

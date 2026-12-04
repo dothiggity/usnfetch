@@ -56,6 +56,28 @@ type ExtraPart struct {
 	Folder string `json:"folder"`
 	Size   int64  `json:"size"`
 	Files  int64  `json:"files"`
+	// With: the folder it was offered from, beside other big ones (TeknoParrot, for its Games
+	// and GamesNotAdded); what else is in that one (its emulator) comes with any of them
+	// (Parts.ExtraWith). "" when it's offered whole.
+	With string `json:"with,omitempty"`
+}
+
+// ExtraWith: what's left of a folder offered as the big folders in it: it comes with any of
+// them, not with every pick.
+type ExtraWith struct {
+	Folder string   // the folder (ExtraPart.With)
+	Dirs   []string // its other folders, taken whole
+	Paths  []string // its own files
+	Size   int64
+	Files  int64
+}
+
+// LeftOut: what a front-end makes or keeps for itself that a pick has no use for (LaunchBox's
+// update installers, backups of its lists, its image cache): never part of a pick.
+type LeftOut struct {
+	Folders []string
+	Size    int64
+	Files   int64
 }
 
 // BiosPart is a BIOS file, or an emulator's folder in a BIOS folder, that comes with any of
@@ -77,6 +99,43 @@ type NoGamesPart struct {
 	Paths   []string // files elsewhere (HyperSpin's main menu video of one)
 	Size    int64
 	Files   int64
+	// Of: each one's folders and files, by its name in lower case: a LaunchBox platform whose
+	// games are in an emulator's folder has them come with that emulator (EmulatorPart.Also)
+	Of map[string]*NoGamesOf
+}
+
+// NoGamesOf: what's named for one system with no games here.
+type NoGamesOf struct {
+	Folders []string
+	Paths   []string
+	Size    int64
+	Files   int64
+}
+
+// add counts folder or file p, of that size, as named for system l (lower case).
+func (ng *NoGamesPart) add(l, p string, folder bool, size, files int64) {
+	if folder {
+		ng.Folders = append(ng.Folders, p)
+	} else {
+		ng.Paths = append(ng.Paths, p)
+	}
+	ng.Size += size
+	ng.Files += files
+	if ng.Of == nil {
+		ng.Of = map[string]*NoGamesOf{}
+	}
+	o := ng.Of[l]
+	if o == nil {
+		o = &NoGamesOf{}
+		ng.Of[l] = o
+	}
+	if folder {
+		o.Folders = append(o.Folders, p)
+	} else {
+		o.Paths = append(o.Paths, p)
+	}
+	o.Size += size
+	o.Files += files
 }
 
 // Parts is a build cut up by system.
@@ -84,6 +143,8 @@ type Parts struct {
 	Systems   []SystemPart
 	Emulators []EmulatorPart
 	Extras    []ExtraPart // biggest first
+	ExtraWith []ExtraWith // what comes with any of the extras offered from one folder
+	LeftOut   LeftOut     // never part of a pick
 	NoGames   NoGamesPart
 	Bios      []BiosPart // what comes with the systems that use it (biosParts)
 	EmuDir    string     // the emulators folder ("" when there is none)
@@ -409,6 +470,15 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 			}
 		}
 	}
+	if pt.Frontend == LaunchBox {
+		gone, err := ix.launchBoxGone(pt, tree{dirs, kids, at}, byKey, idle)
+		if err != nil {
+			return nil, false, err
+		}
+		for l, n := range gone {
+			idle[l] = n
+		}
+	}
 	for r := range roots {
 		i, ok := at[r]
 		if !ok {
@@ -438,10 +508,7 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 		p.Files += d.count
 	}
 	takeIdle := func(d tdir) {
-		ng := &pt.NoGames
-		ng.Folders = append(ng.Folders, d.path)
-		ng.Size += d.size
-		ng.Files += d.count
+		pt.NoGames.add(strings.ToLower(d.name), d.path, true, d.size, d.count)
 		idleSize[strings.ToLower(d.name)] += d.size
 	}
 	var lists []int   // folders whose own files might be laid out one per system
@@ -511,7 +578,10 @@ func (ix *Index) systemParts(read ReadFile) (pt *Parts, whole bool, err error) {
 	for i, n := range ng.Names { // as the front-end names it
 		ng.Names[i] = shown[n]
 	}
-	pt.Extras = ix.extras(pt, dirs, kids, visited)
+	pt.LeftOut = leftOut(pt, tree{dirs, kids, at}, visited)
+	if pt.Extras, pt.ExtraWith, err = ix.extras(pt, dirs, kids, visited); err != nil {
+		return nil, false, err
+	}
 	if pt.Bios, err = ix.biosParts(pt, dirs, kids, visited); err != nil {
 		return nil, false, err
 	}
@@ -610,11 +680,9 @@ func (ix *Index) systemFiles(pt *Parts, dirs []tdir, lists []int, byKey map[stri
 					sp.Size += size.Int64
 					sp.Files++
 				} else {
-					ng := &pt.NoGames
-					ng.Paths = append(ng.Paths, p.String)
-					ng.Size += size.Int64
-					ng.Files++
-					idleSize[strings.ToLower(strings.TrimSuffix(name.String, path.Ext(name.String)))] += size.Int64
+					l := strings.ToLower(strings.TrimSuffix(name.String, path.Ext(name.String)))
+					pt.NoGames.add(l, p.String, false, size.Int64, 1)
+					idleSize[l] += size.Int64
 				}
 			}
 			rows.Close()
@@ -675,12 +743,101 @@ func (ix *Index) onlyArt(dirs []tdir, kids map[int64][]int, i int) bool {
 // marks: n SQL placeholders, "?,?,?".
 func marks(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
 
+// launchBoxOwn: folders among LaunchBox's platforms' art and videos that are its own.
+var launchBoxOwn = map[string]bool{"platforms": true, "platform icons": true, "platform categories": true, "playlists": true,
+	"badges": true, "media packs": true, "cache-lb": true, "cache-bb": true}
+
+// launchBoxGone: platforms taken out of LaunchBox with their art left behind: folders in its
+// Images, Videos, Manuals, Music and Images/Platforms named for no platform it has (byKey,
+// idle), no playlist of its (Data/Playlists) and none of its own, in two of those at least
+// (one alone may be something else: strategy guides in Manuals). Lower case -> as named.
+func (ix *Index) launchBoxGone(pt *Parts, t tree, byKey map[string]int, idle map[string]string) (map[string]string, error) {
+	playlist := map[string]bool{}
+	if p, ok := t.find(path.Join(pt.Base, "Data", "Playlists")); ok {
+		rows, err := ix.db.Query("SELECT name FROM dir_files WHERE did = ?", t.dirs[t.at[p]].did)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var n sql.NullString
+			if err := rows.Scan(&n); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			playlist[strings.ToLower(strings.TrimSuffix(n.String, path.Ext(n.String)))] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	seen, named := map[string]int{}, map[string]string{}
+	for _, place := range []string{"Images", "Videos", "Manuals", "Music", "Images/Platforms"} {
+		p, ok := t.find(path.Join(pt.Base, place))
+		if !ok {
+			continue
+		}
+		for _, d := range t.children(p) {
+			l := strings.ToLower(d.name)
+			if _, sys := byKey[l]; sys || idle[l] != "" || launchBoxOwn[l] || playlist[l] || Hidden(d.name) {
+				continue
+			}
+			seen[l]++
+			if named[l] == "" {
+				named[l] = d.name
+			}
+		}
+	}
+	out := map[string]string{}
+	for l, n := range seen {
+		if n >= 2 {
+			out[l] = named[l]
+		}
+	}
+	return out, nil
+}
+
+// launchBoxLeftOut: what LaunchBox keeps for itself in its folder: installers of its past
+// updates, backups of its lists, its logs, and its image cache (made again as it's used).
+var launchBoxLeftOut = []string{"Updates", "Backups", "Logs", "Images/Cache-LB", "Images/Cache-BB"}
+
+// leftOut: what of the front-end's own a pick never takes (LeftOut), of what goes with no
+// system (visited).
+func leftOut(pt *Parts, t tree, visited []int) LeftOut {
+	var lo LeftOut
+	if pt.Frontend != LaunchBox {
+		return lo
+	}
+	rest := map[string]bool{}
+	for _, i := range visited {
+		rest[t.dirs[i].path] = true
+	}
+	for _, rel := range launchBoxLeftOut {
+		p, ok := t.find(path.Join(pt.Base, rel))
+		if !ok || !rest[p] {
+			continue
+		}
+		d := t.dirs[t.at[p]]
+		lo.Folders = append(lo.Folders, p)
+		lo.Size += d.size
+		lo.Files += d.count
+	}
+	return lo
+}
+
+// mediaLeast: the least a folder among LaunchBox's platforms' art, videos, manuals or music
+// that's no platform's is to be a tick of its own (strategy guides, playlists' videos), not
+// part of every pick.
+const mediaLeast = 1e9
+
 // extras: the big folders that go with no system and hold nothing that does (TeknoParrot's
 // games beside a LaunchBox; a front-end's second collection), biggest first, at most 8: at
-// least 10 GB and 0.5% of the build. One holding two or more that big is offered as those.
+// least 10 GB and 0.5% of the build. One holding two or more that big is offered as those,
+// and the rest of it comes with any of them (ExtraWith: TeknoParrot's emulator). In
+// LaunchBox's Images, Videos, Manuals and Music, a folder of no platform's is one from 1 GB.
 // A BIOS folder never is: its BIOS files go with any pick. Only what's big in it and holds no
 // BIOS is (bigBios: PCSX2's texture packs, Mupen64Plus's hi-res textures).
-func (ix *Index) extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []int) []ExtraPart {
+func (ix *Index) extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []int) ([]ExtraPart, []ExtraWith, error) {
 	held := map[string]bool{} // folders holding something that goes with a system or is an emulator
 	hold := func(p string) {
 		for !held[p] {
@@ -702,39 +859,94 @@ func (ix *Index) extras(pt *Parts, dirs []tdir, kids map[int64][]int, visited []
 	if pt.EmuDir != "" {
 		hold(pt.EmuDir)
 	}
+	skip := map[string]bool{} // never part of a pick
+	for _, f := range pt.LeftOut.Folders {
+		skip[f] = true
+	}
+	media := map[string]bool{}
+	if pt.Frontend == LaunchBox {
+		for _, m := range []string{"Images", "Videos", "Manuals", "Music"} {
+			media[strings.ToLower(path.Join(pt.Base, m))] = true
+		}
+	}
 	least := max(10e9, pt.Size/200)
 	var out []ExtraPart
-	var offer func(i int)
-	offer = func(i int) {
+	var with []ExtraWith
+	var offer func(i int) error
+	offer = func(i int) error {
 		var big []int
 		for _, k := range kids[dirs[i].did] {
 			if dirs[k].size >= least {
 				big = append(big, k)
 			}
 		}
-		if len(big) >= 2 {
-			for _, k := range big {
-				offer(k)
-			}
-			return
+		if len(big) < 2 {
+			out = append(out, ExtraPart{Folder: dirs[i].path, Size: dirs[i].size, Files: dirs[i].count})
+			return nil
 		}
-		out = append(out, ExtraPart{Folder: dirs[i].path, Size: dirs[i].size, Files: dirs[i].count})
+		w := ExtraWith{Folder: dirs[i].path, Size: dirs[i].size, Files: dirs[i].count}
+		for _, k := range kids[dirs[i].did] {
+			switch d := dirs[k]; {
+			case d.size >= least:
+				w.Size, w.Files = w.Size-d.size, w.Files-d.count
+				if err := offer(k); err != nil {
+					return err
+				}
+			case biosFolder(d.path): // its BIOS files go with the systems that use them
+				w.Size, w.Files = w.Size-d.size, w.Files-d.count
+			default:
+				w.Dirs = append(w.Dirs, d.path)
+			}
+		}
+		if dirs[i].nfiles > 0 {
+			rows, err := ix.db.Query("SELECT f.path FROM dir_files df JOIN files f ON f.fid = df.fid WHERE df.did = ?", dirs[i].did)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var p sql.NullString
+				if err := rows.Scan(&p); err != nil {
+					rows.Close()
+					return err
+				}
+				w.Paths = append(w.Paths, p.String)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		if w.Files > 0 {
+			sort.Strings(w.Paths)
+			with = append(with, w)
+		}
+		return nil
 	}
 	for _, i := range visited {
 		d := dirs[i]
-		if d.did == 0 || held[d.path] || !held[parentOf(d.path)] {
+		if d.did == 0 || held[d.path] || !held[parentOf(d.path)] || skip[d.path] {
 			continue
 		}
-		if biosFolder(d.path) {
+		switch {
+		case biosFolder(d.path):
 			for _, k := range ix.bigBios(dirs, kids, i) {
 				out = append(out, ExtraPart{Folder: dirs[k].path, Size: dirs[k].size, Files: dirs[k].count})
 			}
-		} else if d.size >= least {
-			offer(i)
+		case d.size >= least:
+			if err := offer(i); err != nil {
+				return nil, nil, err
+			}
+		case d.size >= mediaLeast && media[strings.ToLower(parentOf(d.path))]:
+			out = append(out, ExtraPart{Folder: d.path, Size: d.size, Files: d.count})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Size > out[j].Size })
-	return out[:min(len(out), 8)]
+	out = out[:min(len(out), 8)]
+	// what's left of a folder whose big folders were all cut from the list stays with the rest
+	with = slices.DeleteFunc(with, func(w ExtraWith) bool {
+		return !slices.ContainsFunc(out, func(x ExtraPart) bool { return within(x.Folder, w.Folder) })
+	})
+	return out, with, nil
 }
 
 // biosFolder: a folder Bioses reads: one named bios, or RetroArch's system folder.

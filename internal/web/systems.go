@@ -50,14 +50,35 @@ func (s *Server) systemRoutes() {
 			if pt.UsesKnown {
 				used, runs = append([]string{}, e.Systems...), append([]string{}, e.Runs...)
 			}
+			// the art of the platforms whose games are in its folder comes with it (pickSystems)
+			art := []map[string]any{}
+			for _, n := range e.Also {
+				if o := pt.NoGames.Of[strings.ToLower(n)]; o != nil {
+					art = append(art, map[string]any{"name": strings.ToLower(n), "size": o.Size, "files": o.Files})
+				}
+			}
 			emus = append(emus, map[string]any{"name": e.Name, "folder": e.Folder, "size": e.Size, "files": e.Files, "systems": used, "runs": runs,
-				"also": append([]string{}, e.Also...)})
+				"also": append([]string{}, e.Also...), "also_art": art})
 			rest, restFiles = rest-e.Size, restFiles-e.Files
 		}
 		extras := make([]map[string]any, 0, len(pt.Extras))
 		for _, x := range pt.Extras {
 			extras = append(extras, map[string]any{"folder": x.Folder, "size": x.Size, "files": x.Files})
 			rest, restFiles = rest-x.Size, restFiles-x.Files
+		}
+		with := make([]map[string]any, 0, len(pt.ExtraWith)) // what comes with any big folder offered from it
+		for _, w := range pt.ExtraWith {
+			with = append(with, map[string]any{"folder": w.Folder, "size": w.Size, "files": w.Files})
+			rest, restFiles = rest-w.Size, restFiles-w.Files
+		}
+		var leftOut any // what the front-end keeps for itself: never part of a pick
+		if lo := pt.LeftOut; lo.Files > 0 {
+			names := make([]string, len(lo.Folders))
+			for i, f := range lo.Folders {
+				names[i] = strings.TrimPrefix(strings.TrimPrefix(f, pt.Base), "/")
+			}
+			leftOut = map[string]any{"folders": names, "size": lo.Size, "files": lo.Files}
+			rest, restFiles = rest-lo.Size, restFiles-lo.Files
 		}
 		bios := make([]map[string]any, 0, len(pt.Bios))
 		for _, b := range pt.Bios {
@@ -70,7 +91,8 @@ func (s *Server) systemRoutes() {
 			rest, restFiles = rest-ng.Size, restFiles-ng.Files
 		}
 		free, total := diskSpace(s.M.Settings.CompleteDir)
-		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras, "bios": bios, "no_games": noGames,
+		return map[string]any{"systems": systems, "emulators": emus, "emulators_known": pt.UsesKnown, "extras": extras, "extra_with": with, "left_out": leftOut,
+			"bios": bios, "no_games": noGames,
 			"frontend": pt.Frontend, "emu_dir": pt.EmuDir, "base": pt.Base,
 			"rest": rest, "rest_files": restFiles, "size": pt.Size, "files": pt.Files, "free": free, "total": total}, nil
 	})
@@ -154,12 +176,42 @@ func pickSystems(ix *share.Index, read share.ReadFile, systems, emulators, extra
 			skipDir[x.Folder] = true
 		}
 	}
-	if !noGames {
-		for _, f := range pt.NoGames.Folders {
+	for _, w := range pt.ExtraWith { // with any big folder offered from it (TeknoParrot's emulator)
+		if slices.ContainsFunc(pt.Extras, func(x share.ExtraPart) bool {
+			return wantExtra[x.Folder] && (x.Folder == w.Folder || strings.HasPrefix(x.Folder, w.Folder+"/"))
+		}) {
+			continue
+		}
+		for _, f := range w.Dirs {
 			skipDir[f] = true
 		}
-		for _, p := range pt.NoGames.Paths {
+		for _, p := range w.Paths {
 			skipFile[p] = true
+		}
+	}
+	for _, f := range pt.LeftOut.Folders {
+		skipDir[f] = true
+	}
+	if !noGames {
+		// the art of a platform whose games are in an emulator's folder comes with that emulator
+		keep := map[string]bool{}
+		for _, e := range pt.Emulators {
+			if wantEmu[e.Folder] {
+				for _, n := range e.Also {
+					keep[strings.ToLower(n)] = true
+				}
+			}
+		}
+		for l, o := range pt.NoGames.Of {
+			if keep[l] {
+				continue
+			}
+			for _, f := range o.Folders {
+				skipDir[f] = true
+			}
+			for _, p := range o.Paths {
+				skipFile[p] = true
+			}
 		}
 	}
 	for _, b := range pt.Bios { // BIOS files and folders: with the systems that use them

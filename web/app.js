@@ -1634,6 +1634,16 @@ async function pickSystemsDialog(s) {
   const bios = r.bios || [];   // BIOS files and folders: each comes with any picked system that uses it
   const biosOn = () => bios.filter((b) => b.systems.some((f) => picked.has(f)));
   const extraOn = new Set((kept && kept.extras_on || []).filter((f) => extras.some((x) => x.folder === f)));
+  // what's left of a folder offered as the big folders in it (TeknoParrot's emulator) comes with any of them
+  const inside = (f, p) => f === p || f.startsWith(p + "/");
+  const withOn = () => (r.extra_with || []).filter((w) => [...extraOn].some((f) => inside(f, w.folder)));
+  // the art of the platforms whose games are in a ticked emulator's folder comes with it (once, and not again with "no games here")
+  const emuArt = () => { const m = new Map(); for (const e of r.emulators) if (emuOn.has(e.folder)) for (const a of e.also_art || []) m.set(a.name, a); return [...m.values()]; };
+  const lo = r.left_out || null;   // what the front-end keeps for itself (LaunchBox's update installers): never part of a pick
+  const leftWords = (folders) => {   // in words: "update installers, backups, logs and image cache"
+    const w = [...new Set(folders.map((f) => ({ updates: "update installers", backups: "backups", logs: "logs" })[f.toLowerCase()] || (/cache/i.test(f) ? "image cache" : f)))];
+    return w.length > 1 ? `${w.slice(0, -1).join(", ")} and ${w[w.length - 1]}` : w.join("");
+  };
   // the art, videos and settings of systems with no games in the build (HyperSpin's menus of
   // games kept elsewhere): a tick of its own, off unless ticked here before
   const ng = r.no_games || null;
@@ -1711,7 +1721,9 @@ async function pickSystemsDialog(s) {
     for (const f of picked) sys += byFolder[f].size;
     for (const b of biosOn()) sys += b.size;
     for (const e of r.emulators) if (emuOn.has(e.folder)) emu += e.size;
+    if (!ngOn) for (const a of emuArt()) emu += a.size;
     for (const x of extras) if (extraOn.has(x.folder)) extra += x.size;
+    for (const w of withOn()) extra += w.size;
     if (ngOn) extra += ng.size;
     const dl = sys + emu + extra + r.rest;
     const fit = r.total != null && dl > r.total ? "bad" : r.free != null && dl > r.free ? "warn" : "";
@@ -1742,7 +1754,9 @@ async function pickSystemsDialog(s) {
     const items = [...picked].map((f) => [byFolder[f].name, { folder: true, size: byFolder[f].size, count: byFolder[f].files }])
       .concat(r.emulators.filter((e) => emuOn.has(e.folder)).map((e) => [`${e.name} (emulator)`, { folder: true, size: e.size, count: e.files }]))
       .concat(on.map((x) => [x.folder, { folder: true, size: x.size, count: x.files }]))
-      .concat(ngOn ? [["Systems with no games here", { folder: true, size: ng.size, count: ng.files }]] : [])
+      .concat(withOn().map((w) => [`The rest of ${w.folder}`, { folder: true, size: w.size, count: w.files }]))
+      .concat(ngOn ? [["Systems with no games here", { folder: true, size: ng.size, count: ng.files }]]
+        : emuArt().length ? [["Art of the platforms in those emulators", { folder: true, size: emuArt().reduce((a, x) => a + x.size, 0), count: emuArt().reduce((a, x) => a + x.files, 0) }]] : [])
       .concat(biosOn().length ? [["Their BIOS files", { folder: true, size: biosOn().reduce((a, b) => a + b.size, 0), count: biosOn().reduce((a, b) => a + b.files, 0) }]] : [])
       .concat([[`${feItself} and the rest`, { folder: true, size: r.rest, count: r.rest_files }]]);
     go.disabled = true;
@@ -1753,7 +1767,8 @@ async function pickSystemsDialog(s) {
   drawSystems(); drawEmus(); drawExtras();
   put(box,
     h("div", { class: "muted" }, `Each system comes with its games, artwork, videos, manuals and game list${bios.length ? ", and the BIOS files it uses" : ""}. `,
-      `${feItself} and the rest (themes, playlists, ${bios.length ? "BIOS files not matched to a system" : "BIOS files"}: ${fmtBytes(r.rest)}) always come along. Nothing else does unless you tick it.`),
+      `${feItself} and the rest (themes, playlists, ${bios.length ? "BIOS files not matched to a system" : "BIOS files"}: ${fmtBytes(r.rest)}) always come along. Nothing else does unless you tick it.`,
+      lo ? h("div", { class: "faint small", style: { marginTop: "4px" }, title: lo.folders.join(", ") }, `Left out of every pick: ${fe}'s ${leftWords(lo.folders)} (${fmtBytes(lo.size)}). It doesn't need them.`) : null),
     sums,   // in view while ticking: the lists scroll in their own boxes
     h("div", { class: "syspick-head" }, filt, h("button", { class: "btn sm", type: "button", onclick: () => setAll(true) }, "All"), h("button", { class: "btn sm", type: "button", onclick: () => setAll(false) }, "None")),
     sysBox,
@@ -1762,7 +1777,8 @@ async function pickSystemsDialog(s) {
       emuBox) : null,
     extras.length || ng ? h("div", { class: "stack tight" }, h("div", { class: "k2" }, "Big folders"),
       h("div", { class: "help" }, "These go with none of the systems: " + (ng ? `the art, videos and settings ${fe} has for systems with no games in this build, ` : "") +
-        "other collections, a system named differently, or texture packs in a BIOS folder."),
+        "other collections, a system named differently, strategy guides or playlists' videos, or texture packs in a BIOS folder." +
+        ((r.extra_with || []).length ? ` What else is in ${names(r.extra_with.map((w) => w.folder))} comes with any of its folders.` : "")),
       extraBox) : null);
   drawSums();
   setTimeout(() => filt.focus(), 30);
