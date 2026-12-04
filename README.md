@@ -19,7 +19,8 @@ you download is up to you.
 
 - Browse a share before you download it, with a box-art gallery for game builds.
 - Download what you tick, or the whole share. It shows the size and your free space first.
-- Download just the systems you want from a big build, with the emulators and BIOS files they use.
+- Download just the systems you want from a big build, with the emulators and BIOS files they use
+  (that one's still buggy).
 - Search every build you've opened for a game or a BIOS file.
 - Search inside one build by kind: games, BIOS, videos, pictures, music, documents, archives.
 - Put games straight into RetroBat, Batocera, ES-DE / EmuDeck or LaunchBox, art included.
@@ -86,7 +87,8 @@ Settings, the catalog and your downloads stay. The release notes say if anything
   never came out in them: set the regions to USA for USA copies only. Games with no region in
   their name, like arcade sets, still come. So do each system's art and game list.
 - **Pick systems** on a build's page downloads only the systems you tick. It knows LaunchBox,
-  RetroBat, HyperSpin and Batocera builds.
+  RetroBat, HyperSpin and Batocera builds. It's still buggy and can bring along more than it
+  should, so check the size before you queue it.
   - Each system comes with its games, art, videos, manuals, game list and the BIOS files it
     uses. The front-end itself always comes along.
   - Ticking a system ticks the emulator it runs with. You can tick others too, and each says
