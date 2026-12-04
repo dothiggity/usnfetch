@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,12 @@ func TestHardPasswords(t *testing.T) {
 	make := func(t *testing.T, tool, pw string, args ...string) {
 		t.Helper()
 		cmd := exec.Command(tool, args...)
-		cmd.Stdin = strings.NewReader(pw + "\r\n") // its own prompt: no command-line quoting to get wrong
+		// its own prompt: no command-line quoting to get wrong (on Linux a \r would be part of it)
+		end := "\n"
+		if runtime.GOOS == "windows" {
+			end = "\r\n"
+		}
+		cmd.Stdin = strings.NewReader(pw + end)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s %v: %v\n%s", tool, args, err, out)
 		}
