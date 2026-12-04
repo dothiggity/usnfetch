@@ -830,6 +830,74 @@ func (m *Manager) Delete(id string, removeFiles bool) bool {
 	return true
 }
 
+// RetryFailed puts every failed job back in the queue, keeping what each has done (like
+// Resume on each). It returns how many went back.
+func (m *Manager) RetryFailed() int {
+	m.mu.Lock()
+	var failed []*Job
+	for _, id := range m.order {
+		if j := m.jobs[id]; j != nil {
+			failed = append(failed, j)
+		}
+	}
+	m.mu.Unlock()
+	n := 0
+	for _, j := range failed {
+		j.mu.Lock()
+		if j.State == "failed" && !j.deleted {
+			j.State, j.Detail, j.PlanOnly = "queued", "", false
+			j.cancel.Store(false)
+			n++
+		}
+		j.mu.Unlock()
+	}
+	if n > 0 {
+		m.SaveState()
+	}
+	return n
+}
+
+// ClearCompleted takes every completed job out of History, like Delete without its files
+// on each, but saves and tidies the index cache once. It returns how many went.
+func (m *Manager) ClearCompleted() int {
+	m.mu.Lock()
+	var gone []*Job
+	keep := make([]string, 0, len(m.order))
+	for _, id := range m.order {
+		j := m.jobs[id]
+		if j != nil {
+			j.mu.Lock()
+			done := j.State == "completed"
+			if done {
+				j.deleted = true
+			}
+			j.mu.Unlock()
+			if done {
+				gone = append(gone, j)
+				delete(m.jobs, id)
+				continue
+			}
+		}
+		keep = append(keep, id)
+	}
+	m.order = keep
+	m.mu.Unlock()
+	if len(gone) == 0 {
+		return 0
+	}
+	tidy := false
+	for _, j := range gone {
+		if j.IndexFile != "" {
+			j.IndexFile, tidy = "", true
+		}
+	}
+	if tidy {
+		m.TidyIndexCache()
+	}
+	m.SaveState() // also deletes their done records
+	return len(gone)
+}
+
 // inDownloads: a folder inside the download folder (not the folder itself).
 func (m *Manager) inDownloads(dir string) bool {
 	root, _ := filepath.Abs(m.Settings.CompleteDir)

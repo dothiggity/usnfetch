@@ -748,6 +748,13 @@ details.more[open] > summary { margin-bottom: 12px; }
 .adv-toggle { margin-right: 6px; }
 .qhead { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; margin: 0 0 10px; }
 .qhead h2 { font-size: 15px; margin: 0; }
+.qhead.hhead { margin-top: 6px; }
+.hacts { display: flex; gap: 8px; flex-wrap: wrap; }
+/* failed downloads not looked at yet: a red count beside Activity, and in the status bar */
+.nav .badge.bad, .btn .badge.bad { background: var(--bad); color: #1b0808; }
+.nav .badge:not(.hidden) ~ .badge { margin-left: 4px; }
+:root[data-layout="rail"] .nav .badge.bad { top: auto; bottom: 3px; }
+.statusbar .sb-fail { text-decoration: none; }
 
 /* the status bar's text is a link to Activity */
 a.sb-main { color: inherit; text-decoration: none; }

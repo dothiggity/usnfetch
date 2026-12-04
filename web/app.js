@@ -308,7 +308,21 @@ function toolbar(...els) { put($("#toolbar"), ...els); }
 
 function buildNav(active) {
   $("#nav").replaceChildren(...NAV.map(([id, label, ic]) => h("a", { href: "#/" + id, class: active === id ? "on" : "", title: label },
-    icon(ic), label, id === "activity" ? h("span", { class: "badge hidden", id: "nav-badge" }) : null)));
+    icon(ic), label, id === "activity" ? [h("span", { class: "badge hidden", id: "nav-badge" }), h("span", { class: "badge bad hidden", id: "nav-fail" })] : null)));
+  navBadges(lastStatus);   // right away, not at the next poll
+}
+
+// failed downloads: the nav and the status bar say how many until Activity has been looked
+// at (in this browser); a new failure says so again
+const onActivity = () => /^#\/?activity\b/.test(location.hash);
+const unseenFailed = (s) => (s && s.failed && s.failed_at > store.get("ui.failSeen", 0) ? s.failed : 0);
+function navBadges(s) {
+  if (!s) return;
+  if (onActivity() && s.failed_at > store.get("ui.failSeen", 0)) store.set("ui.failSeen", s.failed_at);
+  const b = $("#nav-badge"); if (b) { b.textContent = s.active; b.classList.toggle("hidden", !s.active); }
+  const nf = unseenFailed(s), f = $("#nav-fail");
+  if (f) { f.textContent = nf; f.title = `${nOf(nf, "download")} failed`; f.classList.toggle("hidden", !nf); }
+  if (!nf) { const c = $(".sb-fail"); if (c) c.remove(); }
 }
 
 let lastStatus = null;
@@ -335,11 +349,19 @@ function announceFinished(s) {
   const recent = s.recent || [];
   const newest = recent.reduce((a, j) => Math.max(a, j.finished || 0), 0);
   if (seenFinished == null) { seenFinished = newest; return; }   // first look: old news
-  for (const j of recent.filter((x) => x.finished > seenFinished).reverse()) {
-    if (j.state === "completed") { toast(`Finished: ${jobLabel(j)}`, "ok", { label: "View", href: "#/activity" }); browserNotify("Download finished", jobLabel(j)); }
-    else if (j.state === "failed") { toast(`Failed: ${jobLabel(j)}${j.detail ? " — " + j.detail : ""}`, "bad", { label: "View", href: "#/activity" }); browserNotify("Download failed", jobLabel(j) + (j.detail ? ": " + j.detail : "")); }
-    if (page.onJobDone) page.onJobDone(j);
+  const fresh = recent.filter((x) => x.finished > seenFinished).reverse();
+  const view = onActivity() ? null : { label: "View", href: "#/activity" };   // (on Activity they're right there)
+  // several at once (a provider gone fails the lot): one toast for them, not a stack
+  for (const ok of [true, false]) {
+    const list = fresh.filter((j) => j.state === (ok ? "completed" : "failed"));
+    if (!list.length) continue;
+    const j = list[0], one = list.length === 1;
+    const why = !ok && j.detail && list.every((x) => x.detail === j.detail) ? j.detail : "";
+    const head = one ? `${ok ? "Finished" : "Failed"}: ${jobLabel(j)}` : `${list.length} downloads ${ok ? "finished" : "failed"}`;
+    toast(head + (why ? " — " + why : ""), ok ? "ok" : "bad", view);
+    browserNotify(one ? `Download ${ok ? "finished" : "failed"}` : head, (one ? jobLabel(j) : list.map((x) => jobLabel(x)).join(", ")) + (why ? ": " + why : ""));
   }
+  for (const j of fresh) if (page.onJobDone) page.onJobDone(j);
   seenFinished = Math.max(seenFinished, newest);
 }
 async function pollStatus() {
@@ -351,9 +373,9 @@ async function pollStatus() {
     const look = th.paused ? "paused" : s.running > 0 ? "busy" : "idle";
     const src = `/static/icon-${look}.png`;
     if ($("#logo") && !$("#logo").src.endsWith(src)) { $("#logo").src = src; $("#favicon").href = src; }
+    navBadges(s);   // (first: on Activity, failures count as seen)
     renderStatusBar(s, look);
     $("#ver").textContent = "v" + s.version;
-    const b = $("#nav-badge"); if (b) { b.textContent = s.active; b.classList.toggle("hidden", !s.active); }
   } catch { /* login page or offline */ }
 }
 
@@ -407,6 +429,7 @@ function renderStatusBar(s, look) {
     h("a", { class: "sb-main", href, title: open1 ? "Open this share" : "Open Activity" }, main),
     prog,
     h("div", { class: "sb-stats" },
+      unseenFailed(s) ? h("a", { class: "chip bad sb-fail", href: "#/activity", title: "Open Activity: History has Retry failed" }, `${unseenFailed(s)} failed`) : null,
       th.paused ? null : h("span", { class: "sb-speed", title: th.limit ? `Limited to ${fmtRate(th.limit)}` : "Download speed" },
         icon("download"), h("b", {}, s.speed > 0 ? fmtRate(s.speed) : "0 B/s"), th.limit ? h("span", { class: "faint" }, " / " + fmtRate(th.limit)) : null),
       cur && waiting ? h("span", { class: "sb-queue" }, h("b", {}, waiting), " queued") : null,
@@ -2420,8 +2443,18 @@ async function pageActivity() {
   const banner = h("div", { class: "hidden" });
   const qbox = h("div", { class: "panel" }), hbox = h("div", { class: "tablewrap" });
   const qsum = h("span", { class: "muted small" });   // the queue in all: jobs, what's left, speed and ETA
+  const hacts = h("span", { class: "hacts" });          // Retry failed, Clear completed
   $("#view").append(h("div", { class: "stack" }, banner, h("div", {}, h("div", { class: "qhead" }, h("h2", {}, "Queue"), qsum), qbox),
-    h("div", {}, h("h2", { style: { fontSize: "15px", margin: "6px 0 10px" } }, "History"), hbox)));
+    h("div", {}, h("div", { class: "qhead hhead" }, h("h2", {}, "History"), h("span", { class: "grow" }), hacts), hbox)));
+  const retryFailed = async () => {
+    const r = await api("/jobs/retry-failed", { body: {} });
+    toast(`${nOf(r.n, "download")} back in the queue`, "ok");
+  };
+  const clearCompleted = (n) => async () => {
+    if (!await confirmBox("Clear completed", `Take ${nOf(n, "completed download")} out of History? Their files stay on disk.`, "Clear", "primary")) return;
+    const r = await api("/jobs/clear-completed", { body: {} });
+    toast(`${nOf(r.n, "completed download")} cleared from History`, "ok");
+  };
 
   function renderThrottle(th) {
     th = th || {};
@@ -2490,6 +2523,10 @@ async function pageActivity() {
               j.missing ? h("span", { class: "chip warn" }, `${j.missing} missing`) : null, j.detail ? h("span", { class: "faint" }, j.detail) : null)]);
       return row;
     }) : [emptyState("activity", "Nothing downloading", "Queue shares from the catalog, a share page, or Add links.")]));
+    paint(hacts, d.failed ? h("button", { class: "btn sm", title: "Try every failed download again: files already done are kept", onclick: act(retryFailed) },
+        icon("play"), "Retry failed", h("span", { class: "badge" }, d.failed)) : null,
+      d.completed ? h("button", { class: "btn sm ghost", title: "Take the completed downloads out of History. Their files stay on disk.", onclick: act(clearCompleted(d.completed)) },
+        icon("trash"), "Clear completed") : null);
     paint(hbox, d.history.length ? h("table", { class: "t cardrows" },
       h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "State"), h("th", {}, "Detail"), h("th", { class: "right" }, "Size"), h("th", {}, "Finished"), h("th", { class: "act" }, ""))),
       h("tbody", {}, d.history.map((j) => h("tr", {},

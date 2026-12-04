@@ -989,7 +989,23 @@ func (s *Server) routes() {
 	// jobs
 	s.api("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		h := s.M.History()
-		return map[string]any{"queue": s.M.Queue(), "history": h[:min(300, len(h))], "throttle": s.M.Throttle()}, nil
+		failed, completed := 0, 0 // over all of History, not just the rows sent
+		for _, j := range h {
+			switch j.State {
+			case "failed":
+				failed++
+			case "completed":
+				completed++
+			}
+		}
+		return map[string]any{"queue": s.M.Queue(), "history": h[:min(300, len(h))], "throttle": s.M.Throttle(),
+			"failed": failed, "completed": completed}, nil
+	})
+	s.api("POST /api/jobs/retry-failed", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return map[string]any{"n": s.M.RetryFailed()}, nil
+	})
+	s.api("POST /api/jobs/clear-completed", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		return map[string]any{"n": s.M.ClearCompleted()}, nil
 	})
 	s.api("GET /api/jobs/{id}", func(w http.ResponseWriter, r *http.Request) (any, error) {
 		j := s.M.Get(r.PathValue("id"))
@@ -1186,20 +1202,25 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) (any, error) {
 				"index": j.Index})
 		}
 	}
-	// the jobs that finished last, so the browser can say when one is done or failed
+	// the jobs that finished last, so the browser can say when one is done or failed, and
+	// how many failed in all: every page says so until Activity has been looked at
 	recent := []map[string]any{}
+	failed, failedAt := 0, 0.0
 	for _, j := range s.M.History() {
-		if len(recent) >= 6 {
-			break
+		if j.State == "failed" {
+			failed++
+			if j.Finished != nil {
+				failedAt = max(failedAt, *j.Finished)
+			}
 		}
-		if j.Finished == nil {
+		if len(recent) >= 6 || j.Finished == nil {
 			continue
 		}
 		recent = append(recent, map[string]any{"id": j.JobID, "name": j.Name, "picked": j.Picked, "state": j.State, "detail": j.Detail,
 			"finished": *j.Finished, "share": app.LinkID(j.Link)})
 	}
 	return map[string]any{"version": s.Version, "accounts": accounts, "needs_setup": accounts == "", "disk": disk, "active": len(q), "throttle": s.M.Throttle(), "setup_done": s.M.Settings.SetupDone,
-		"transfer": transfer, "can_restart": s.Restart != nil, "recent": recent,
+		"transfer": transfer, "can_restart": s.Restart != nil, "recent": recent, "failed": failed, "failed_at": failedAt,
 		"running": running, "paused": paused, "speed": speed, "open_shares": open, "opening": opening, "runtime": runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH,
 		"python": runtime.Version(), "data_dir": s.M.DataDir, "index_where": s.M.IndexDir(), "index_elsewhere": s.M.Settings.IndexDir != ""}, nil
 }
